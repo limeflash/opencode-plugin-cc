@@ -1,0 +1,10 @@
+{
+  "name": "opencode",
+  "version": "0.1.0",
+  "description": "Use the opencode CLI from Claude Code. /opencode:ask — read-only one-shot prompt (opencode runs in a throwaway temp dir, never your repo) returned verbatim. Per-call model via --model (glm → GLM 5.2). Multi-provider (opencode-go, ollama-cloud, anthropic, …).",
+  "author": {
+    "name": "limeflash",
+    "url": "https://github.com/limeflash"
+  },
+  "license": "MIT"
+}
