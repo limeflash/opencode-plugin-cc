@@ -130,8 +130,9 @@ try_download() {
     err "checksum mismatch for $asset (want $want, got $got); refusing it"
     return 1
   fi
-  # From stdin: GNU tar reads an archive name with a colon (C:\…) as host:path and tries the network.
-  tar -xzf - -C "$tmp" <"$tmp/$asset" || return 1
+  # No path in tar's arguments at all: GNU tar (Git Bash) mangles a Windows path with a colon (C:\…),
+  # reading it as host:path for the archive and escaping it for -C. Unpack inside the folder instead.
+  (cd "$tmp" && tar -xzf - <"$asset") || return 1
   mv "$tmp/opencode-companion$EXE" "$BIN" && chmod +x "$BIN"
 }
 
