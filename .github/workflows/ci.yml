@@ -39,8 +39,15 @@ jobs:
         shell: bash
         run: |
           v=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' plugins/opencode/.claude-plugin/plugin.json | head -1)
-          if ! curl -fsIL -o /dev/null "https://github.com/${{ github.repository }}/releases/tag/v$v"; then
-            echo "v$v is not released yet; skipping the download check"; exit 0
+          # This platform's asset, as the launcher names it. Not the tag page: a tag is pushed before
+          # its release is built, and the release appears with all its assets at once.
+          case "$(uname -s)" in
+            Darwin) os=apple-darwin ;; Linux) os=unknown-linux-musl ;; *) os=pc-windows-msvc ;;
+          esac
+          case "$(uname -m)" in arm64 | aarch64) arch=aarch64 ;; *) arch=x86_64 ;; esac
+          asset="https://github.com/${{ github.repository }}/releases/download/v$v/opencode-companion-$arch-$os.tar.gz.sha256"
+          if ! curl -fsIL -o /dev/null "$asset"; then
+            echo "v$v has no release asset for $arch-$os yet; skipping the download check"; exit 0
           fi
           unset OPENCODE_COMPANION_BIN
           export CLAUDE_PLUGIN_DATA="$RUNNER_TEMP/dl"
