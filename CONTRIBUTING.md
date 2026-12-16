@@ -50,4 +50,5 @@ export OPENCODE_COMPANION_BIN="$PWD/target/release/opencode-companion"
 
 Bump the three versions, update the changelog, then push a tag `vX.Y.Z`. The release workflow builds
 the companion for every platform and publishes the archives with their SHA-256 sums; the launcher
-downloads the one matching the plugin version.
+downloads the one matching the plugin version. To rebuild an existing tag (say a runner was
+unavailable), run the Release workflow by hand with that tag: `gh workflow run release.yml -f tag=vX.Y.Z`.
