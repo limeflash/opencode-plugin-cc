@@ -92,12 +92,75 @@ pub fn no_console_window(cmd: &mut Command) {
     }
     let _ = cmd;
 }
+/// Start `cmd` in the background, detached from our stdio, and return its pid.
+///
+/// Windows: a process inherits every inheritable handle of its parent, our own stdout and stderr
+/// included, and `std` offers no safe way to turn that off. A worker holding them would keep whoever
+/// reads our output (Claude Code's Bash tool, a test) waiting until the job ends. So the worker is
+/// started by PowerShell's `Start-Process`, which inherits no handles; program and arguments travel in
+/// environment variables, never in the script text. If that fails, it is spawned directly.
 pub fn spawn_detached(cmd: &mut Command) -> std::io::Result<u32> {
+    #[cfg(windows)]
+    if let Some(pid) = start_process_without_handles(cmd) {
+        return Ok(pid);
+    }
     new_group(cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     Ok(cmd.spawn()?.id())
+}
+
+#[cfg(windows)]
+fn start_process_without_handles(cmd: &Command) -> Option<u32> {
+    const SCRIPT: &str = "$p = Start-Process -FilePath $env:OCC_SPAWN_EXE \
+        -ArgumentList $env:OCC_SPAWN_ARGS -WindowStyle Hidden -PassThru; $p.Id";
+    let args = cmd
+        .get_args()
+        .map(|a| windows_quote(&a.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let out = output_within(
+        Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .env("OCC_SPAWN_EXE", cmd.get_program())
+            .env("OCC_SPAWN_ARGS", args),
+        Duration::from_secs(30),
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// One argument quoted for a Windows command line, as `CommandLineToArgvW` reads it back: wrapped in
+/// quotes when it has spaces, tabs or quotes (or is empty); backslashes doubled only before a quote.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn windows_quote(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_owned();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(backslashes));
+                out.push(ch);
+                backslashes = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
 }
 /// Terminate a process and everything below it: SIGTERM to the process, to every descendant, and to
 /// each of their process groups; wait up to `grace`; then SIGKILL whatever is left.
@@ -338,6 +401,21 @@ mod tests {
             std::io::ErrorKind::TimedOut
         );
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn windows_command_line_quoting() {
+        assert_eq!(windows_quote("task-worker"), "task-worker");
+        assert_eq!(windows_quote(""), "\"\"");
+        assert_eq!(
+            windows_quote(r"C:\Users\A B\repo"),
+            r#""C:\Users\A B\repo""#
+        );
+        assert_eq!(
+            windows_quote(r"C:\dir with space\"),
+            r#""C:\dir with space\\""#
+        );
+        assert_eq!(windows_quote(r#"say "hi""#), r#""say \"hi\"""#);
     }
 
     #[test]

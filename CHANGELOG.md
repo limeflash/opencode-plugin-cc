@@ -7,6 +7,8 @@
 - Prompts reach opencode through stdin, not the command line: a review with a large diff failed to start
   on Windows (32 767-character limit) and past 128 KiB on Linux, and argv was visible to `ps`.
 - Windows:
+  - `--background` returns at once: the worker used to inherit the companion's stdout, so Claude Code
+    waited for the whole job;
   - the npm `opencode.cmd` shim is followed to the real `opencode.exe`;
   - liveness checks no longer mark a running job dead when `tasklist` cannot answer;
   - cancel checks that a pid still runs opencode or the companion, judged by the program and not by
