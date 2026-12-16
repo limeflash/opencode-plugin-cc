@@ -26,15 +26,16 @@ pub fn spawn_detached(cmd: &mut Command) -> std::io::Result<u32> {
 /// Signalling only `pid`'s group is not enough: a background worker and the opencode child it runs
 /// live in different groups (each run gets its own so a timeout can kill the run's tools), and a
 /// foreground companion is not a group leader at all. Walking descendants reaches all of them.
-/// Windows: `taskkill /PID <pid> /T /F`. Missing processes are not an error.
+/// Windows: `taskkill /PID <pid> /T /F`. Missing processes are not an error. Pid 0, our own pid and
+/// out-of-range pids are ignored on every platform (`taskkill /T` on our own pid would kill us).
 pub fn kill_tree(pid: u32, grace: Duration) {
+    if pid == 0 || pid == std::process::id() || i32::try_from(pid).is_err() {
+        return;
+    }
     #[cfg(unix)]
     {
         use nix::sys::signal::Signal;
 
-        if pid == 0 || pid == std::process::id() || i32::try_from(pid).is_err() {
-            return;
-        }
         let targets = with_descendants(pid);
         signal_all(&targets, Signal::SIGTERM);
         let until = std::time::Instant::now() + grace;
