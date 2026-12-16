@@ -33,7 +33,7 @@ jobs:
           - { name: linux-aarch64, targets: aarch64-unknown-linux-musl, os: ubuntu-latest, zig: true }
           - { name: windows-x86_64, targets: x86_64-pc-windows-msvc, os: windows-latest }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
@@ -61,7 +61,7 @@ jobs:
             tar -C "target/$target/release" -czf "$asset" "$exe"
             if command -v sha256sum >/dev/null; then sha256sum "$asset" > "$asset.sha256"; else shasum -a 256 "$asset" > "$asset.sha256"; fi
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: opencode-companion-*
@@ -70,14 +70,14 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
       - name: tag matches plugin version
         run: |
           v=$(python3 -c 'import json;print(json.load(open("plugins/opencode/.claude-plugin/plugin.json"))["version"])')
           test "v$v" = "$TAG"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -95,7 +95,7 @@ jobs:
           ' CHANGELOG.md > notes.md
           test -s notes.md
           printf '\n---\n\nInstall: `/plugin marketplace add limeflash/opencode-plugin-cc`, then `/plugin install opencode@limeflash-opencode`.\n' >> notes.md
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.TAG }}
           name: ${{ env.TAG }}
