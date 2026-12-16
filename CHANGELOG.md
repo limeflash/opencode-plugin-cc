@@ -1,5 +1,52 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Prompts reach opencode through stdin, not the command line: a review with a large diff failed to start
+  on Windows (32 767-character limit) and past 128 KiB on Linux, and argv was visible to `ps`.
+- Windows:
+  - the npm `opencode.cmd` shim is followed to the real `opencode.exe`;
+  - liveness checks no longer mark a running job dead when `tasklist` cannot answer;
+  - cancel checks that a pid still runs opencode or the companion, judged by the program and not by
+    its arguments (on Unix too);
+  - `/opencode:setup` finds `npm.cmd`;
+  - unquoted Windows paths in arguments keep their backslashes.
+- Ctrl-C or a timeout now reaches opencode as well (it shares the companion's process group).
+- A read-only run is failed only when opencode itself reports a write. Files edited by you meanwhile
+  are listed as a note, and only the files that actually changed are named.
+- The stop gate's timeout counts from hook entry and ends before Claude Code's own limit.
+- Cancel no longer overwrites a job that completed at the same moment, and a job cancelled while queued
+  does not start.
+- Snapshots never read FIFOs, devices or symlink targets; a run no longer hangs on such untracked files.
+- The companion's git calls ignore `GIT_DIR`, `GIT_WORK_TREE` and similar variables, so they always act
+  on the repository they run in.
+- Secret redaction covers lowercase and YAML assignments, short passwords and quoted passphrases. It now
+  also applies to job logs and worktree commit messages. `ask --file` refuses a binary file rather than
+  sending it unredacted.
+- A failed `--worktree` run still says where its branch is.
+- A corrupt `state.json` is kept as `state.json.corrupt` instead of being overwritten, and state writes
+  are synced to disk.
+- `--prompt-file` is read relative to `--cwd`.
+- Launcher:
+  - takes over an install lock left by a killed install instead of waiting 10 minutes;
+  - installs a source build atomically;
+  - bounds downloads with timeouts;
+  - stops on Ctrl-C instead of carrying on with the next install step;
+  - no longer leaves the download archive behind.
+- The crate ships its own `Cargo.lock` and release profile, so a build from source by the launcher is
+  locked and optimised.
+
+### Changed
+
+- Foreground runs no longer echo progress to stderr unless it is a terminal: Claude Code read every
+  line into its context. Set `OPENCODE_COMPANION_PROGRESS=1` to see it anyway.
+- Errors quote at most the last 2 KiB of opencode's stderr.
+- Quick probes (`opencode --version`, `models`, `providers list`) give up after 30–60 s.
+- The integration tests use a Rust test double instead of a shell script and run on Windows too. CI
+  checks the launcher's download and source build on all three platforms.
+
 ## 0.2.0 — 2026-12-16
 
 A rewrite. The Bash wrapper is replaced by `opencode-companion`, a Rust binary that the plugin downloads

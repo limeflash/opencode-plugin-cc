@@ -43,12 +43,13 @@ jobs:
         run: pip3 install ziglang && cargo install --locked cargo-zigbuild
       - name: build
         shell: bash
+        working-directory: plugins/opencode/companion
         run: |
           for target in $(echo "${{ matrix.targets }}" | tr ',' ' '); do
             if [ "${{ matrix.zig }}" = "true" ]; then
-              cargo zigbuild --release --locked --target "$target" -p opencode-companion
+              cargo zigbuild --release --locked --target "$target" --bin opencode-companion
             else
-              cargo build --release --locked --target "$target" -p opencode-companion
+              cargo build --release --locked --target "$target" --bin opencode-companion
             fi
           done
       - name: package
@@ -58,7 +59,7 @@ jobs:
             exe=opencode-companion
             case "$target" in *windows*) exe=opencode-companion.exe ;; esac
             asset=opencode-companion-$target.tar.gz
-            tar -C "target/$target/release" -czf "$asset" "$exe"
+            tar -C "plugins/opencode/companion/target/$target/release" -czf "$asset" "$exe"
             if command -v sha256sum >/dev/null; then sha256sum "$asset" > "$asset.sha256"; else shasum -a 256 "$asset" > "$asset.sha256"; fi
           done
       - uses: actions/upload-artifact@v4

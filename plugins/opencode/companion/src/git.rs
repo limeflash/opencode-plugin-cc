@@ -66,18 +66,36 @@ pub fn git(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
     git_env(cwd, args, &[])
 }
 
+/// Variables that point git at a repository other than the one around `cwd` (set by a bare-repo
+/// dotfiles setup, or inherited from a git hook). The companion always means the repository it runs
+/// in, so they are removed from every git call; [`git_env`]'s own variables are applied afterwards.
+pub const LOCATING_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+];
+
 /// [`git`] with extra environment variables (e.g. `GIT_INDEX_FILE` for a scratch index).
 pub fn git_env(
     cwd: &Path,
     args: &[&str],
     env: &[(&str, &std::ffi::OsStr)],
 ) -> anyhow::Result<String> {
-    let out = std::process::Command::new("git")
-        .current_dir(cwd)
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(cwd)
         .args(["-c", "core.quotepath=off", "-c", "color.ui=never"])
         .arg("--no-pager")
         .args(args)
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::null());
+    for key in LOCATING_ENV {
+        cmd.env_remove(key);
+    }
+    let out = cmd
         .env("GIT_TERMINAL_PROMPT", "0")
         .envs(env.iter().copied())
         .output()
@@ -337,37 +355,88 @@ fn untracked_files(root: &Path, files: &[String]) -> String {
     }
     out
 }
-/// Fingerprint of everything a read-only run must not change: `git status --porcelain=v1 -z
-/// --untracked-files=all`, the binary diff of tracked files against HEAD (index + worktree; on an
-/// unborn branch, the staged and unstaged diffs), and every untracked file's bytes. Unreadable paths
-/// (sockets, broken symlinks, permission errors) contribute their path and the error kind instead of
-/// failing the whole fingerprint. Ignored files are not covered.
-pub fn fingerprint(repo: &Path) -> anyhow::Result<String> {
+/// Per-file state of a work tree, from [`fingerprint`]: path → digest, plus [`HEAD_KEY`].
+pub type Snapshot = std::collections::BTreeMap<String, String>;
+
+/// Key of the `HEAD` commit in a [`Snapshot`], so a commit made during a run also counts.
+pub const HEAD_KEY: &str = "HEAD";
+
+/// Snapshot of everything a read-only run must not change: `HEAD`, and for every staged, unstaged or
+/// untracked path, a digest of which of those lists it is in and of its bytes on disk. Comparing two
+/// snapshots with [`changed_paths`] names exactly the files that changed in between, not every file
+/// that was already dirty. Unreadable paths (deleted files, sockets, broken symlinks, permission errors)
+/// contribute the error kind instead. Ignored files are not covered.
+pub fn fingerprint(repo: &Path) -> anyhow::Result<Snapshot> {
     use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(git(
-        repo,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-    )?);
-    if git(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok() {
-        h.update(git(repo, &["diff", "HEAD", "--binary", "--no-ext-diff"])?);
-    } else {
-        h.update(git(
-            repo,
-            &["diff", "--cached", "--binary", "--no-ext-diff"],
-        )?);
-        h.update(git(repo, &["diff", "--binary", "--no-ext-diff"])?);
-    }
-    for path in working_tree_state(repo)?.untracked {
-        h.update(path.as_bytes());
-        h.update([0]);
-        match std::fs::read(repo.join(&path)) {
-            Ok(bytes) => h.update(bytes),
-            Err(e) => h.update(format!("unreadable:{:?}", e.kind())),
+    let state = working_tree_state(repo)?;
+    let mut snapshot = Snapshot::new();
+    let head = git(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).unwrap_or_default();
+    snapshot.insert(HEAD_KEY.to_owned(), head.trim().to_owned());
+    let lists = [
+        ("staged", &state.staged),
+        ("unstaged", &state.unstaged),
+        ("untracked", &state.untracked),
+    ];
+    let mut paths: Vec<&String> = lists.iter().flat_map(|(_, list)| list.iter()).collect();
+    paths.sort();
+    paths.dedup();
+    for path in paths {
+        let mut h = Sha256::new();
+        for (name, list) in &lists {
+            if list.contains(path) {
+                h.update(name.as_bytes());
+                h.update([0]);
+            }
         }
-        h.update([0]);
+        hash_entry(&repo.join(path), &mut h);
+        snapshot.insert(path.clone(), hex::encode(h.finalize()));
     }
-    Ok(hex::encode(h.finalize()))
+    Ok(snapshot)
+}
+
+/// Feed one path's state into `h` without following it anywhere surprising: a regular file's bytes
+/// (streamed), a symlink's target path, and only the kind of anything else (a FIFO would block a read,
+/// a link to `/dev/zero` would never end). Errors contribute their kind.
+fn hash_entry(path: &Path, h: &mut sha2::Sha256) {
+    use sha2::Digest;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) => return h.update(format!("unreadable:{:?}", e.kind())),
+    };
+    let kind = meta.file_type();
+    if kind.is_symlink() {
+        h.update(b"symlink:");
+        let target = std::fs::read_link(path).unwrap_or_default();
+        h.update(target.to_string_lossy().as_bytes());
+    } else if kind.is_file() {
+        let streamed = std::fs::File::open(path).and_then(|mut f| {
+            use std::io::Read;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                match f.read(&mut buf)? {
+                    0 => return Ok(()),
+                    n => h.update(&buf[..n]),
+                }
+            }
+        });
+        if let Err(e) = streamed {
+            h.update(format!("unreadable:{:?}", e.kind()));
+        }
+    } else {
+        h.update(format!("special:{kind:?}"));
+    }
+}
+
+/// Paths whose state differs between two snapshots (appeared, disappeared or changed), sorted; a new
+/// commit shows as [`HEAD_KEY`].
+pub fn changed_paths(before: &Snapshot, after: &Snapshot) -> Vec<String> {
+    let mut keys: Vec<&String> = before.keys().chain(after.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    keys.into_iter()
+        .filter(|k| before.get(*k) != after.get(*k))
+        .cloned()
+        .collect()
 }
 pub fn status_paths(repo: &Path) -> anyhow::Result<Vec<String>> {
     let state = working_tree_state(repo)?;
@@ -418,7 +487,33 @@ mod tests {
             ctx.summary,
             "Reviewing 0 staged, 1 unstaged, and 0 untracked file(s)."
         );
-        assert_ne!(before, fingerprint(repo)?);
+        let after = fingerprint(repo)?;
+        assert_eq!(changed_paths(&before, &after), vec!["file"]);
+        // Only what changed since the snapshot is named, not what was already dirty.
+        std::fs::write(repo.join("other"), "new\n")?;
+        assert_eq!(changed_paths(&after, &fingerprint(repo)?), vec!["other"]);
+        git(repo, &["add", "-A"])?;
+        git(
+            repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "x",
+            ],
+        )?;
+        let committed = changed_paths(&after, &fingerprint(repo)?);
+        assert!(committed.contains(&HEAD_KEY.to_owned()), "{committed:?}");
+        // An untracked link to an endless device is hashed as a link, never read.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/dev/zero", repo.join("zero"))?;
+            let snap = fingerprint(repo)?;
+            assert!(snap.contains_key("zero"));
+        }
         Ok(())
     }
 

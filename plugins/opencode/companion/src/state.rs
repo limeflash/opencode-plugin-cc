@@ -159,10 +159,15 @@ impl Store {
     /// the user-wide file; a workspace file written before they moved there is used until the
     /// user-wide file exists.
     pub fn load(&self) -> State {
-        let mut state: State = std::fs::read(self.dir.join("state.json"))
-            .ok()
-            .and_then(|s| serde_json::from_slice(&s).ok())
-            .unwrap_or_default();
+        let path = self.dir.join("state.json");
+        let mut state: State = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                // Keep the damaged file for inspection before the next write replaces it.
+                let _ = quarantine(&path);
+                State::default()
+            }),
+            Err(_) => State::default(),
+        };
         if let Some(prefs) = self.load_prefs() {
             prefs.apply_to(&mut state.config);
         }
@@ -321,15 +326,7 @@ impl Store {
 
 /// `git rev-parse --show-toplevel` from `cwd`, else `cwd` itself.
 pub fn workspace_root(cwd: &Path) -> PathBuf {
-    std::process::Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(cwd)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| PathBuf::from(s.trim()))
-        .unwrap_or_else(|| cwd.to_path_buf())
+    crate::git::repo_root(cwd).unwrap_or_else(|_| cwd.to_path_buf())
 }
 
 /// Replace the summary with the same id, or add it. Never moves a cancelled summary to another status.
@@ -354,14 +351,37 @@ fn upsert(state: &mut State, summary: Job) {
     }
 }
 
+/// Write through a temp file and rename, with the data on disk before the rename: a crash leaves
+/// the old file or the new one, never an empty one.
 fn atomic_write(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
     let tmp = path.with_file_name(format!(
         "{}.tmp-{}",
         path.file_name().unwrap_or_default().to_string_lossy(),
         std::process::id()
     ));
-    std::fs::write(&tmp, data)?;
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
     std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+/// Copy an unreadable file aside as `<name>.corrupt` (the first copy is kept).
+fn quarantine(path: &Path) -> std::io::Result<()> {
+    let aside = path.with_file_name(format!(
+        "{}.corrupt",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    if !aside.exists() {
+        std::fs::copy(path, &aside)?;
+        eprintln!(
+            "opencode-companion: {} was unreadable; a copy is kept at {}",
+            path.display(),
+            aside.display()
+        );
+    }
     Ok(())
 }
 
@@ -386,6 +406,10 @@ mod tests {
         assert!(store.load().config.stop_review_gate);
         std::fs::write(store.dir.join("state.json"), b"bad").expect("valid test or invariant");
         assert_eq!(store.load(), State::default());
+        assert_eq!(
+            std::fs::read(store.dir.join("state.json.corrupt")).expect("kept aside"),
+            b"bad"
+        );
     }
 
     #[test]

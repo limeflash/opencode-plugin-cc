@@ -9,7 +9,8 @@ Everything marked *verified* below was checked live against opencode 1.19.6 and 
 ## 1. Facts about opencode the design rests on
 
 - `opencode run [message..] --format json` prints **JSONL**, one event per line, exit 0 on success,
-  exit 1 on an `error` event. No stdin needed (`</dev/null` is fine). *verified*
+  exit 1 on an `error` event. A piped stdin is read to its end and used as the message (appended to
+  any message arguments); a TTY stdin is not read. *verified on 1.19.6*
 - Events (all carry `type`, `timestamp`, `sessionID`; most carry `part`):
   - `step_start` — `part.messageID`.
   - `text` — `part.text`, `part.messageID`. **The answer is the text of the LAST assistant message
@@ -38,8 +39,7 @@ Everything marked *verified* below was checked live against opencode 1.19.6 and 
 ## 2. Layout
 
 ```
-Cargo.toml                         workspace: members = ["plugins/opencode/companion"]
-plugins/opencode/
+plugins/opencode/                  what Claude Code installs (nothing above it is shipped)
   .claude-plugin/plugin.json
   commands/*.md                    slash commands (thin: call the launcher)
   agents/opencode-rescue.md        forwarding subagent
@@ -48,7 +48,6 @@ plugins/opencode/
   prompts/*.md                     review, adversarial-review, stop-gate templates
   schemas/review-output.schema.json
   scripts/companion                POSIX launcher: finds or builds or downloads the binary
-  scripts/companion.cmd            Windows launcher
   companion/                       the Rust crate (inside the plugin dir so a plugin install can build it)
     Cargo.toml  src/…  tests/…
 ```
@@ -136,8 +135,18 @@ job is marked `failed`. This turns "should be read-only" into "proven read-only 
 ## 5. Running opencode (`opencode.rs`)
 
 `OPENCODE_BIN` env overrides the binary (tests use a fake). Build the command:
-`opencode run --format json --print-logs --log-level ERROR [--pure] [-m M] [--variant E] [--agent A] [-s ID] [--auto] [--title T] --dir D -- <prompt>`
-with cwd = D, stdin null, stdout piped, stderr piped (keep the last 64 KiB in a ring buffer).
+`opencode run --format json --print-logs --log-level ERROR [--pure] [-m M] [--variant E] [--agent A] [-s ID] [--auto] [--title T] --dir D`
+with cwd = D, the prompt written to a piped stdin by its own thread, stdout piped, stderr piped (keep the
+last 64 KiB in a ring buffer; at most its last 2 KiB become an error message). The prompt is never in
+argv: an inline diff passes Windows' 32 767-character command line and Linux's 128 KiB per argument,
+and argv is readable by every local user. opencode stays in the companion's process group, so a
+Ctrl-C or a timeout signal sent to the group reaches it. On Windows, `opencode.exe` is looked up on
+PATH, and an npm/pnpm `opencode.cmd` shim is followed to the `.exe` it launches: arguments to a `.cmd`
+pass through `cmd.exe`.
+
+stdout is read as bytes (a line that is not UTF-8 is converted lossily, not fatal); when it closes,
+the run is still timed until opencode exits. Foreground progress is echoed to stderr only when it is a
+terminal (or `OPENCODE_COMPANION_PROGRESS=1`): Claude Code reads stderr into its context.
 
 Reader threads feed stdout lines and parsed stderr provider errors into one channel; the calling
 thread consumes it and feeds each stdout line to `EventSink`:
@@ -148,8 +157,9 @@ thread consumes it and feeds each stdout line to `EventSink`:
 - Progress callback per event → job log line, e.g. `[12:03:04] read src/main.rs`, `bash: cargo test`,
   `step finished (tool-calls) 11k tok`.
 
-Timeout: optional `--timeout-secs` (default none for task, 900 for stop gate); on timeout kill the
-child tree and report.
+Timeout: optional (none for task; the stop gate gets the hook's 900 s minus a 60 s margin, counted from
+hook entry); on timeout kill the child tree and report. Quick probes (`--version`, `models`,
+`providers list`) are bounded too, 30–60 s.
 
 Provider stalls: when the model provider fails (spent quota, expired key, outage), `opencode run`
 retries silently and emits **no JSON event** — the only trace is a `level=ERROR message="stream error"
@@ -230,10 +240,13 @@ unexpectedly" (codex leaves such jobs "running" forever).
 
 Background: spawn `current_exe() task-worker --job-id ID --cwd WS` detached
 (unix: `setsid` via `pre_exec`, stdio null; windows: `DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP`),
-record its pid. The worker runs opencode in the same process group so cancel can kill the group.
+record its pid. The worker runs opencode in its own process group.
 
-Cancel: SIGTERM the process group, wait 3 s, SIGKILL; windows `taskkill /PID n /T /F`. Mark cancelled,
-log it. Status of others untouched.
+Cancel: mark cancelled under the state lock, only if the job is still active (a job that completed
+meanwhile is left alone and reported as not running); a worker that finds its job cancelled before it
+started does not run. Then, if the pid still runs one of our programs (command line or image name
+mentions opencode or the companion's own file name), SIGTERM its tree, wait 3 s, SIGKILL; windows
+`taskkill /PID n /T /F`. `session-end` cancels the session's jobs in parallel (its hook has 10 s).
 
 `status` (no id): markdown table — id, kind, status, phase, elapsed, model, tokens/cost, summary — for
 jobs of the current Claude session (all with `--all`), plus review-gate on/off. With id: full detail
@@ -291,6 +304,6 @@ login`, set a default model). `ready` = opencode present and ≥1 provider.
 - Tests: unit tests for arg splitting, event parsing (fixtures in `tests/fixtures/*.jsonl` recorded
   from real opencode), last-message extraction, JSON extraction/validation, redaction, model resolution,
   state locking/pruning/liveness, permission JSON merge. Integration tests with a fake opencode
-  (`tests/fake-opencode` script selected by `OPENCODE_BIN`, behaviour picked by env) covering ask,
+  (the `fake-opencode` test binary, `tests/support/fake_opencode.rs`, selected by `OPENCODE_BIN`, behaviour picked by env; runs on every OS) covering ask,
   review (valid JSON, invalid-then-repaired, invalid twice), task foreground/background/status/result/
   cancel, resume, worktree, stop hook allow/block/failure, read-only violation detection.

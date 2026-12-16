@@ -256,9 +256,19 @@ Install opencode with `npm i -g opencode-ai` and make sure it is on `PATH`. Alte
 
 </details>
 
+<details>
+<summary><b>I want to watch a run's progress</b></summary>
+
+`/opencode:status <id>` shows the phase and the last log lines of any job. A foreground run prints its
+progress only to a terminal, so it does not fill Claude's context. To see it anyway, set
+`OPENCODE_COMPANION_PROGRESS=1`.
+
+</details>
+
 ## Development
 
 ```bash
+cd plugins/opencode/companion
 cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 

@@ -121,18 +121,17 @@ pub fn report(store: &crate::state::Store, actions_taken: Vec<String>) -> Report
         .as_ref()
         .and_then(|_| find_in_path(&bin.to_string_lossy()))
         .map(|p| p.display().to_string());
-    let npm = Command::new("npm")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success());
+    // A PATH lookup, not `npm --version`: on Windows npm is `npm.cmd`, which `Command` does not find.
+    let npm = find_in_path("npm").is_some();
     let providers = if version.is_some() {
-        Command::new(&bin)
-            .args(["providers", "list"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| parse_providers(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_default()
+        crate::process::output_within(
+            Command::new(&bin).args(["providers", "list"]),
+            std::time::Duration::from_secs(30),
+        )
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_providers(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
     } else {
         Vec::new()
     };

@@ -106,13 +106,34 @@ fn rules() -> &'static [Rule] {
             // `$VAR` / `${VAR}` references are not secrets and are left alone.
             around(
                 "secret-assignment",
-                r##"(?m)(?P<pre>^[+\- ]?\s*(?:export\s+)?[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS?)[A-Z0-9_]*\s*=\s*)(?P<value>[^\s'"#$][^\s'"#]{11,})(?P<post>)"##,
+                r##"(?m)(?P<pre>^[+\- ]?\s*(?:export\s+)?[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS?)[A-Z0-9_]*\s*=\s*)(?P<value>[^\s'"#$][^\s'"#]{7,})(?P<post>)"##,
+            ),
+            // The same in any case and in YAML (`api_key: …`), for unmistakable names only. A value
+            // is one bare word ending the assignment: code such as `token = get_token()` or a type
+            // such as `secret: Option<String>,` has brackets or punctuation and is left alone.
+            around(
+                "secret-assignment",
+                r##"(?mi)(?P<pre>^[+\- ]?\s*(?:export\s+)?[a-z0-9_.-]*(?:api[_-]?key|access[_-]?key|private[_-]?key|secret|token|credentials?)[a-z0-9_.-]*\s*[=:]\s*)(?P<value>[^\s'"#$(){}\[\]<>,;][^\s'"#(){}\[\]<>,;]{7,})(?P<post>[ \t\r]|$)"##,
+            ),
+            // Passwords are often short (`DB_PASSWORD=hunter2`).
+            around(
+                "secret-assignment",
+                r##"(?mi)(?P<pre>^[+\- ]?\s*(?:export\s+)?[a-z0-9_.-]*passw(?:or)?d[a-z0-9_.-]*\s*[=:]\s*)(?P<value>[^\s'"#$(){}\[\]<>,;][^\s'"#(){}\[\]<>,;]{3,})(?P<post>[ \t\r]|$)"##,
+            ),
+            // A quoted password or passphrase, spaces included.
+            around(
+                "secret-assignment",
+                r##"(?i)(?P<pre>(?:passw(?:or)?d|passphrase)[A-Za-z0-9_-]*["']?\s*[:=]\s*")(?P<value>[^"\n\[][^"\n]{3,})(?P<post>")"##,
+            ),
+            around(
+                "secret-assignment",
+                r##"(?i)(?P<pre>(?:passw(?:or)?d|passphrase)[A-Za-z0-9_-]*["']?\s*[:=]\s*')(?P<value>[^'\n\[][^'\n]{3,})(?P<post>')"##,
             ),
             // Quoted literal assigned to a secret-looking name in code or config:
             // `password = "…"`, `"apiKey": "…"`, `client_secret: '…'`.
             around(
                 "secret-assignment",
-                r##"(?i)(?P<pre>(?:api[_-]?key|apikey|secret|token|passw(?:or)?d|credentials?)[A-Za-z0-9_-]*["']?\s*[:=]\s*["'])(?P<value>[^"'\s]{12,})(?P<post>["'])"##,
+                r##"(?i)(?P<pre>(?:api[_-]?key|apikey|secret|token|passw(?:or)?d|credentials?)[A-Za-z0-9_-]*["']?\s*[:=]\s*["'])(?P<value>[^"'\s\[][^"'\s]{7,})(?P<post>["'])"##,
             ),
         ]
     });
@@ -179,6 +200,32 @@ mod tests {
 
         let r = redact("password = 'correct-horse-battery'");
         assert_eq!(r.text, "password = '[REDACTED:secret-assignment]'");
+
+        for (text, want) in [
+            (
+                "api_key=abcd1234efgh5678",
+                "api_key=[REDACTED:secret-assignment]",
+            ),
+            (
+                "  api_key: abcd1234efgh5678",
+                "  api_key: [REDACTED:secret-assignment]",
+            ),
+            (
+                "DB_PASSWORD=hunter2",
+                "DB_PASSWORD=[REDACTED:secret-assignment]",
+            ),
+            // CRLF files.
+            (
+                "api_key: abcdefghij\r\ndb_password: hunter2\r\n",
+                "api_key: [REDACTED:secret-assignment]\r\ndb_password: [REDACTED:secret-assignment]\r\n",
+            ),
+            (
+                r#"password = "correct horse battery staple""#,
+                r#"password = "[REDACTED:secret-assignment]""#,
+            ),
+        ] {
+            assert_eq!(redact(text).text, want, "{text}");
+        }
     }
 
     #[test]
@@ -191,6 +238,11 @@ mod tests {
             "export API_KEY=$API_KEY",
             "token = 'short'",
             "fn secret_santa() {}",
+            "password = hash_password_with_salt(input, salt)",
+            "    password: String,",
+            "    token: Option<String>,",
+            "api_key = os.environ[\"API_KEY\"]",
+            "secret: config.get(name)",
             "skip-ahead and sk-short",
         ] {
             let r = redact(text);
@@ -207,7 +259,7 @@ mod tests {
             "IAABCDEFGHIJKLMNOP AK",
             "IAZZZZZZZZZZZZZZZZ password = \"abcdefghijklmnop\""
         ));
-        assert_eq!(r.total(), 3);
+        assert_eq!(r.total(), 3, "{:?} {}", r.hits, r.text);
         assert_eq!(
             r.notice().as_deref(),
             Some("3 secrets redacted before sending (aws-access-key, secret-assignment)")

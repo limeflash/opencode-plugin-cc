@@ -293,6 +293,19 @@ pub struct Tracker {
     echo: bool,
 }
 
+/// Forces progress lines onto stderr even when it is not a terminal (debugging).
+pub const PROGRESS_ENV: &str = "OPENCODE_COMPANION_PROGRESS";
+
+/// Whether to echo progress to stderr: only for a person at a terminal. Claude Code reads a command's
+/// stderr into its context, where a line per tool call would only repeat what the final answer and the
+/// job log already hold.
+fn progress_wanted(requested: bool) -> bool {
+    use std::io::IsTerminal;
+    requested
+        && (std::io::stderr().is_terminal()
+            || std::env::var_os(PROGRESS_ENV).is_some_and(|v| v == "1"))
+}
+
 impl Tracker {
     /// New job, created `running` with this process as owner.
     pub fn begin(
@@ -308,7 +321,7 @@ impl Tracker {
         job.model = request.as_ref().and_then(|r| r.model.clone());
         job.request = request;
         job.log_file = Some(store.log_file(&job.id));
-        Self::start(store, job, echo, true)
+        Self::start(store, job, progress_wanted(echo), true)
     }
 
     /// Take over a queued job (background worker).
@@ -379,7 +392,8 @@ impl Tracker {
         if line.chars().count() > 200 {
             line = line.chars().take(200).collect::<String>() + "…";
         }
-        self.log(&line);
+        // Tool summaries quote commands and paths; the log is kept on disk.
+        self.log(&secrets::redact(&line).text);
         let current = self.job.phase.clone();
         match p {
             Progress::Tool(t) => self.set_phase(&t.tool.clone()),
@@ -501,17 +515,61 @@ fn run_opencode(t: &mut Tracker, spec: &RunSpec) -> Result<RunOutcome> {
     opencode::run(spec, &mut |p| t.progress(p))
 }
 
-fn violation(root: &Path, before: &Option<String>) -> Option<String> {
+/// What a read-only run left behind in the repository.
+enum Guard {
+    /// opencode reported writing files (its tools are denied writes, so this means they got through):
+    /// the run fails.
+    Violation(String),
+    /// Files changed while opencode ran, but opencode reported no write: most likely the user or
+    /// another tool editing meanwhile. Reported, not failed.
+    Note(String),
+}
+
+impl Guard {
+    /// Apply to a finished run: a violation fails it, a note is appended to its output.
+    fn apply(guard: Option<Self>, rendered: &mut String) -> (Status, Option<String>) {
+        match guard {
+            Some(Guard::Violation(w)) => {
+                eprintln!("{w}");
+                (Status::Failed, Some(w))
+            }
+            Some(Guard::Note(n)) => {
+                eprintln!("{n}");
+                rendered.push_str("\n\n");
+                rendered.push_str(&n);
+                (Status::Completed, None)
+            }
+            None => (Status::Completed, None),
+        }
+    }
+}
+
+/// Compare the repository with its snapshot from before a read-only run. `touched` are the files
+/// opencode's own write/edit/patch tools reported as written.
+fn violation(root: &Path, before: &Option<git::Snapshot>, touched: &[String]) -> Option<Guard> {
     let before = before.as_ref()?;
     let after = git::fingerprint(root).ok()?;
-    if &after == before {
-        return None;
+    let changed = git::changed_paths(before, &after);
+    if !touched.is_empty() {
+        let mut files: Vec<String> = touched.to_vec();
+        files.extend(
+            changed
+                .iter()
+                .filter(|p| !touched.iter().any(|t| Path::new(t).ends_with(p.as_str())))
+                .cloned(),
+        );
+        return Some(Guard::Violation(format!(
+            "WARNING: the read-only run changed files: {}",
+            files.join(", ")
+        )));
     }
-    let paths = git::status_paths(root).unwrap_or_default();
-    Some(format!(
-        "WARNING: the read-only run changed files: {}",
-        paths.join(", ")
-    ))
+    (!changed.is_empty()).then(|| {
+        Guard::Note(format!(
+            "Note: these files changed while opencode ran, but opencode reported no writes (most \
+             likely edits made meanwhile): {}",
+            changed.join(", ")
+        ))
+    })
 }
 
 fn done_from(
@@ -620,6 +678,11 @@ fn exec_ask(t: &mut Tracker, req: &TaskRequest, files: &[String]) -> Result<Done
                 merge_redactions(&mut red, &r);
                 std::fs::write(&dest, r.text)?;
             }
+            // Not text: redaction cannot look inside, so it is not handed over unredacted.
+            Err(e) if req.redact && e.kind() == std::io::ErrorKind::InvalidData => bail!(
+                "{} is not a text file, so its secrets cannot be redacted. Pass --no-redact to send it as is.",
+                src.display()
+            ),
             _ => {
                 std::fs::copy(&src, &dest)?;
             }
@@ -767,7 +830,7 @@ fn exec_review(t: &mut Tracker, flavor: Flavor, req: &TaskRequest) -> Result<Don
             parsed = review::parse(&answer);
         }
     }
-    let violated = violation(&root, &before);
+    let guard = violation(&root, &before, &acc.touched);
     let facts = RunFacts {
         model: model.clone(),
         tokens: acc.tokens.total,
@@ -797,13 +860,7 @@ fn exec_review(t: &mut Tracker, flavor: Flavor, req: &TaskRequest) -> Result<Don
             result.parse_error = Some(err);
         }
     }
-    let (status, error) = match violated {
-        Some(w) => {
-            eprintln!("{w}");
-            (Status::Failed, Some(w))
-        }
-        None => (Status::Completed, None),
-    };
+    let (status, error) = Guard::apply(guard, &mut result.rendered);
     let mut done = done_from(status, error, result, acc, model);
     done.needs_attention = attention;
     Ok(done)
@@ -841,7 +898,8 @@ fn cmd_task(rest: &[OsString]) -> Result<i32> {
         prompt = if file == "-" {
             read_stdin()?
         } else {
-            std::fs::read_to_string(file)
+            // Relative to --cwd, like `ask --file`.
+            std::fs::read_to_string(c.cwd.join(file))
                 .map_err(|e| anyhow!("Cannot read prompt file {file}: {e}"))?
         };
     }
@@ -948,7 +1006,8 @@ fn exec_task(t: &mut Tracker, req: &TaskRequest) -> Result<Done> {
     acc.add(&outcome);
     let mut body = String::new();
     if let Some((root, info)) = &wt {
-        let summary: String = req.prompt.chars().take(72).collect();
+        // The redacted prompt: the commit message stays in git history.
+        let summary: String = spec.prompt.chars().take(72).collect();
         match worktree::commit(info, &summary) {
             Ok(stat) if stat.trim().is_empty() => match worktree::discard(root, info) {
                 Ok(()) => body.push_str(
@@ -971,21 +1030,21 @@ fn exec_task(t: &mut Tracker, req: &TaskRequest) -> Result<Done> {
         }
     }
     if !outcome.succeeded() {
-        bail!("{}", outcome.failure_message());
+        // Keep the worktree pointer: partial work may already be committed to its branch.
+        if body.is_empty() {
+            bail!("{}", outcome.failure_message());
+        }
+        bail!("{}\n\n{body}", outcome.failure_message());
     }
     let mut rendered = outcome.answer.clone();
     if !body.is_empty() {
         rendered.push_str("\n\n");
         rendered.push_str(&body);
     }
-    let violated = guard_root.as_ref().and_then(|r| violation(r, &before));
-    let (status, error) = match violated {
-        Some(w) => {
-            eprintln!("{w}");
-            (Status::Failed, Some(w))
-        }
-        None => (Status::Completed, None),
-    };
+    let guard = guard_root
+        .as_ref()
+        .and_then(|r| violation(r, &before, &outcome.touched_files));
+    let (status, error) = Guard::apply(guard, &mut rendered);
     let result = JobResult {
         rendered,
         raw: outcome.answer,
@@ -1040,6 +1099,11 @@ fn cmd_worker(rest: &[OsString]) -> Result<i32> {
         .clone()
         .ok_or_else(|| anyhow!("Job {id} has no stored request"))?;
     let mut t = Tracker::adopt(&c.store, job, false)?;
+    // Cancelled while queued (before its pid was recorded, so nothing was killed): do not start.
+    if t.job.status == Status::Cancelled {
+        t.log("cancelled before it started");
+        return Ok(exit::OK);
+    }
     let r = execute(&mut t, &req);
     conclude(t, r)?;
     Ok(exit::OK)
