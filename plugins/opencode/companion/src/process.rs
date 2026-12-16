@@ -117,26 +117,39 @@ fn signal_all(pids: &[u32], sig: nix::sys::signal::Signal) {
         }
     }
 }
+/// Whether a process with this pid exists. Pid 0 (Unix: "my group"; Windows: the System Idle
+/// Process) and out-of-range pids are never alive.
 pub fn is_alive(pid: u32) -> bool {
+    if pid == 0 || i32::try_from(pid).is_err() {
+        return false;
+    }
     #[cfg(unix)]
     {
-        i32::try_from(pid).ok().filter(|n| *n > 0).is_some_and(|n| {
-            use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
-            matches!(kill(Pid::from_raw(n), None), Ok(()) | Err(Errno::EPERM))
-        })
+        use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+        #[allow(clippy::cast_possible_wrap)]
+        let n = pid as i32;
+        matches!(kill(Pid::from_raw(n), None), Ok(()) | Err(Errno::EPERM))
     }
     #[cfg(windows)]
     {
         Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
             .output()
             .ok()
-            .is_some_and(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .split_whitespace()
-                    .any(|s| s == pid.to_string())
-            })
+            .is_some_and(|o| tasklist_has_pid(&String::from_utf8_lossy(&o.stdout), pid))
     }
+}
+
+/// `tasklist /FO CSV /NH` rows look like `"name.exe","1234","Console","1","12,345 K"`: match the
+/// PID column exactly (a localized "no tasks" line has no such column).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn tasklist_has_pid(csv: &str, pid: u32) -> bool {
+    let want = pid.to_string();
+    csv.lines()
+        .filter_map(|line| line.split("\",\"").nth(1))
+        .any(|field| field.trim_matches('"') == want)
 }
 
 /// Whether `pid` still runs one of our programs (the companion or opencode), judged by its command
@@ -171,6 +184,20 @@ mod tests {
     fn self_alive() {
         assert!(is_alive(std::process::id()));
         assert!(!is_alive(0));
+        assert!(!is_alive(u32::MAX));
+    }
+
+    #[test]
+    fn tasklist_rows_match_the_pid_column_only() {
+        let rows = "\"System Idle Process\",\"0\",\"Services\",\"0\",\"8 K\"\r\n\
+                    \"opencode.exe\",\"1234\",\"Console\",\"1\",\"5,678 K\"\r\n";
+        assert!(tasklist_has_pid(rows, 1234));
+        assert!(!tasklist_has_pid(rows, 5));
+        assert!(!tasklist_has_pid(rows, 678));
+        assert!(!tasklist_has_pid(
+            "INFO: No tasks are running which match the specified criteria.\r\n",
+            1234
+        ));
     }
 
     #[cfg(unix)]
