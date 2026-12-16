@@ -122,9 +122,14 @@ impl<'a> Lexer<'a> {
                         None => return Some(Err(start)),
                     }
                 },
-                '\\' => match chars.next() {
-                    Some((_, ch)) => word.push(ch),
-                    None => word.push('\\'),
+                // Outside quotes a backslash escapes only what the shell would treat specially;
+                // before anything else it is kept, so Windows paths (`C:\\Users\\me`) survive.
+                '\\' => match chars.peek().map(|&(_, ch)| ch) {
+                    Some(ch) if ch.is_whitespace() || "'\"\\$`".contains(ch) => {
+                        word.push(ch);
+                        chars.next();
+                    }
+                    _ => word.push('\\'),
                 },
                 c => word.push(c),
             }
@@ -330,6 +335,16 @@ mod tests {
 
     fn raw(s: &str, spec: &Spec) -> Result<Parsed, UsageError> {
         parse(&[OsString::from(s)], spec)
+    }
+
+    #[test]
+    fn unquoted_windows_paths_keep_their_backslashes() {
+        let p = raw(r"--prompt-file C:\Users\me\spec.md", &FREE).expect("parses");
+        assert_eq!(p.value("prompt-file"), Some(r"C:\Users\me\spec.md"));
+        let p = raw(r"--prompt-file my\ spec.md", &FREE).expect("parses");
+        assert_eq!(p.value("prompt-file"), Some("my spec.md"));
+        let p = raw(r#"--prompt-file a\"b"#, &FREE).expect("parses");
+        assert_eq!(p.value("prompt-file"), Some(r#"a"b"#));
     }
 
     #[test]

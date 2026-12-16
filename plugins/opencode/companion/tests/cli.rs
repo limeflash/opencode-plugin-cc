@@ -1,5 +1,5 @@
-#![cfg(unix)]
-//! End-to-end tests: the real binary against `tests/fake-opencode`.
+//! End-to-end tests: the real binary against the `fake-opencode` test double
+//! (`tests/support/fake_opencode.rs`), on every platform.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -45,7 +45,7 @@ impl Env {
     }
 
     fn command(&self, mode: &str) -> Command {
-        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-opencode");
+        let fake = env!("CARGO_BIN_EXE_fake-opencode");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_opencode-companion"));
         cmd.current_dir(self.repo.path())
             .env("OPENCODE_BIN", fake)
@@ -209,6 +209,28 @@ fn read_only_violation_is_detected() {
 }
 
 #[test]
+fn edits_made_meanwhile_are_noted_not_failed() {
+    let env = Env::new();
+    std::fs::write(env.repo.path().join("dirty-before.txt"), "x").expect("write");
+    let o = env.run(&["review"], "edit-behind-its-back");
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("Looks fine"), "{}", o.stdout);
+    assert!(
+        o.stdout.contains("changed while opencode ran"),
+        "{}",
+        o.stdout
+    );
+    assert!(o.stdout.contains("a.txt"));
+    assert!(
+        !o.stdout.contains("dirty-before.txt"),
+        "already-dirty files are not blamed: {}",
+        o.stdout
+    );
+    let s = env.run(&["status", "--all"], "answer");
+    assert!(s.stdout.contains("completed"), "{}", s.stdout);
+}
+
+#[test]
 fn task_write_foreground_lists_touched_files() {
     let env = Env::new();
     let o = env.run(&["task", "--write", "make", "a", "file"], "write-file");
@@ -217,6 +239,15 @@ fn task_write_foreground_lists_touched_files() {
     assert!(o.stdout.contains("opencode -s ses_fake1"));
     assert!(env.log().contains("ARG: --auto"));
     assert!(env.repo.path().join("out.txt").exists());
+    // Claude reads stderr too: no progress echo unless asked for.
+    assert!(!o.stderr.contains("[opencode]"), "{}", o.stderr);
+    let loud = out(env
+        .command("answer")
+        .env("OPENCODE_COMPANION_PROGRESS", "1")
+        .args(["task", "explain"])
+        .output()
+        .expect("run"));
+    assert!(loud.stderr.contains("[opencode]"), "{}", loud.stderr);
     let s = env.run(&["status"], "answer");
     assert!(s.stdout.contains("completed"));
 }
@@ -274,12 +305,7 @@ fn cancel_kills_a_slow_background_task() {
     let s = env.run(&["status", &id], "slow");
     assert!(s.stdout.contains("cancelled"), "{}", s.stdout);
     wait_for("opencode process to exit", || {
-        !Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(Stdio::null())
-            .status()
-            .expect("kill")
-            .success()
+        !opencode_companion::process::is_alive(pid)
     });
     // stays cancelled even after the worker had a chance to notice
     std::thread::sleep(Duration::from_millis(500));

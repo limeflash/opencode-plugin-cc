@@ -13,12 +13,154 @@ pub fn new_group(cmd: &mut Command) {
         cmd.creation_flags(0x00000200 | 0x08000000);
     }
 }
+/// `cmd.output()`, but bounded by `limit`: for quick probes such as `opencode --version`, which must not
+/// hang a command when opencode is stuck. Past the limit the probe's tree is killed and `TimedOut`
+/// returned. The probe gets its own group, and its pipes are read with the same deadline, so a
+/// grandchild that keeps them open after the probe exits cannot hold us either: a pipe it holds comes
+/// back empty.
+pub fn output_within(cmd: &mut Command, limit: Duration) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::sync::mpsc;
+    use std::time::Instant;
+    new_group(cmd);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            let _ = tx.send(bytes);
+        });
+        rx
+    };
+    let out = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let until = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= until {
+            kill_tree(child.id(), Duration::ZERO);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("no answer within {}s", limit.as_secs()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // The probe is done; a pipe still open belongs to a stray grandchild. Wait for it only until the
+    // deadline (at least a moment, for output still in flight).
+    let collect = |rx: mpsc::Receiver<Vec<u8>>| {
+        let wait = until
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(200));
+        rx.recv_timeout(wait).unwrap_or_default()
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: collect(out),
+        stderr: collect(err),
+    })
+}
+
+/// Windows: run without opening a console window (the process group is left alone, so Ctrl-C still
+/// reaches the child). Elsewhere a no-op.
+pub fn no_console_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let _ = cmd;
+}
+/// Start `cmd` in the background, detached from our stdio, and return its pid.
+///
+/// Windows: a process inherits every inheritable handle of its parent, our own stdout and stderr
+/// included, and `std` offers no safe way to turn that off. A worker holding them would keep whoever
+/// reads our output (Claude Code's Bash tool, a test) waiting until the job ends. So the worker is
+/// started by PowerShell's `Start-Process`, which inherits no handles; program and arguments travel in
+/// environment variables, never in the script text. If that fails, it is spawned directly.
 pub fn spawn_detached(cmd: &mut Command) -> std::io::Result<u32> {
+    #[cfg(windows)]
+    if let Some(pid) = start_process_without_handles(cmd) {
+        return Ok(pid);
+    }
     new_group(cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     Ok(cmd.spawn()?.id())
+}
+
+#[cfg(windows)]
+fn start_process_without_handles(cmd: &Command) -> Option<u32> {
+    const SCRIPT: &str = "$p = Start-Process -FilePath $env:OCC_SPAWN_EXE \
+        -ArgumentList $env:OCC_SPAWN_ARGS -WindowStyle Hidden -PassThru; $p.Id";
+    let args = cmd
+        .get_args()
+        .map(|a| windows_quote(&a.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let out = output_within(
+        Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .env("OCC_SPAWN_EXE", cmd.get_program())
+            .env("OCC_SPAWN_ARGS", args),
+        Duration::from_secs(30),
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// One argument quoted for a Windows command line, as `CommandLineToArgvW` reads it back: wrapped in
+/// quotes when it has spaces, tabs or quotes (or is empty); backslashes doubled only before a quote.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn windows_quote(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_owned();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(backslashes));
+                out.push(ch);
+                backslashes = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
 }
 /// Terminate a process and everything below it: SIGTERM to the process, to every descendant, and to
 /// each of their process groups; wait up to `grace`; then SIGKILL whatever is left.
@@ -118,7 +260,8 @@ fn signal_all(pids: &[u32], sig: nix::sys::signal::Signal) {
     }
 }
 /// Whether a process with this pid exists. Pid 0 (Unix: "my group"; Windows: the System Idle
-/// Process) and out-of-range pids are never alive.
+/// Process) and out-of-range pids are never alive. On Windows, when `tasklist` cannot answer the
+/// process counts as alive: calling a running job dead would fail it while it keeps working.
 pub fn is_alive(pid: u32) -> bool {
     if pid == 0 || i32::try_from(pid).is_err() {
         return false;
@@ -132,30 +275,46 @@ pub fn is_alive(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()
-            .is_some_and(|o| tasklist_has_pid(&String::from_utf8_lossy(&o.stdout), pid))
+        tasklist(pid).is_none_or(|csv| tasklist_image(&csv, pid).is_some())
     }
 }
 
-/// `tasklist /FO CSV /NH` rows look like `"name.exe","1234","Console","1","12,345 K"`: match the
-/// PID column exactly (a localized "no tasks" line has no such column).
+/// The image name (`opencode.exe`) of `pid` in `tasklist /FO CSV /NH` output, whose rows look like
+/// `"name.exe","1234","Console","1","12,345 K"`. Matches the PID column exactly; a localized
+/// "no tasks" line has no such column.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn tasklist_has_pid(csv: &str, pid: u32) -> bool {
+fn tasklist_image(csv: &str, pid: u32) -> Option<String> {
     let want = pid.to_string();
-    csv.lines()
-        .filter_map(|line| line.split("\",\"").nth(1))
-        .any(|field| field.trim_matches('"') == want)
+    csv.lines().find_map(|line| {
+        let mut fields = line.trim().split("\",\"");
+        let image = fields.next()?.trim_start_matches('"');
+        (fields.next()?.trim_end_matches('"') == want).then(|| image.to_owned())
+    })
+}
+
+/// `tasklist` output for one pid; `None` when tasklist itself could not run.
+#[cfg(windows)]
+fn tasklist(pid: u32) -> Option<String> {
+    let out = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Whether `pid` still runs one of our programs (the companion or opencode), judged by its command
-/// line. Guards against pid reuse: a job record outlives its process, and its pid may since belong to
-/// an unrelated program that must not be killed. Unknown (no `ps`, e.g. on Windows) counts as ours.
+/// line on Unix and its image name on Windows (see [`is_our_program`]). Guards against pid reuse: a
+/// job record outlives its process, and its pid may since belong to an unrelated program that must not
+/// be killed. A process that is gone is not ours; when `ps` / `tasklist` cannot run at all, the answer
+/// is unknown and counts as ours, so cancel still works.
 pub fn looks_like_ours(pid: u32) -> bool {
+    if pid == 0 || i32::try_from(pid).is_err() {
+        return false;
+    }
     #[cfg(unix)]
     {
         let out = Command::new("ps")
@@ -164,7 +323,7 @@ pub fn looks_like_ours(pid: u32) -> bool {
             .stderr(Stdio::null())
             .output();
         match out {
-            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).contains("opencode"),
+            Ok(o) if o.status.success() => is_our_program(&String::from_utf8_lossy(&o.stdout)),
             // ps ran and found no such process: nothing of ours to kill.
             Ok(_) => false,
             Err(_) => true,
@@ -172,9 +331,44 @@ pub fn looks_like_ours(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        let _ = pid;
-        true
+        match tasklist(pid) {
+            Some(csv) => tasklist_image(&csv, pid).is_some_and(|image| is_our_program(&image)),
+            None => true,
+        }
     }
+}
+
+/// Whether a command line (Unix `ps -o command=`) or image name (Windows) is opencode or this
+/// companion, judged by the program itself, never by its arguments: the line starts with the running
+/// executable's path (background workers are started from it), or the program's file name, without
+/// `.exe`, is `opencode`, `opencode-companion` or the running executable's own name (a companion
+/// renamed through `OPENCODE_COMPANION_BIN`). Case-insensitive.
+fn is_our_program(text: &str) -> bool {
+    let text = text.trim();
+    let exe = std::env::current_exe().ok();
+    if let Some(path) = exe.as_ref().and_then(|p| p.to_str()) {
+        if !path.is_empty() && text.starts_with(path) {
+            return true;
+        }
+    }
+    let program = text.split_whitespace().next().unwrap_or("");
+    let stem = |name: &str| {
+        let name = name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(name)
+            .to_lowercase();
+        name.strip_suffix(".exe").map(str::to_owned).unwrap_or(name)
+    };
+    let program = stem(program);
+    let own = exe
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| stem(&n.to_string_lossy()));
+    !program.is_empty()
+        && (program == "opencode"
+            || program == "opencode-companion"
+            || own.is_some_and(|own| own == program))
 }
 #[cfg(test)]
 mod tests {
@@ -187,17 +381,102 @@ mod tests {
         assert!(!is_alive(u32::MAX));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn output_within_times_out_and_returns_output() {
+        let quick = output_within(
+            Command::new("sh").args(["-c", "echo hi; echo err >&2"]),
+            Duration::from_secs(10),
+        )
+        .expect("quick");
+        assert_eq!(String::from_utf8_lossy(&quick.stdout), "hi\n");
+        assert_eq!(String::from_utf8_lossy(&quick.stderr), "err\n");
+        let started = std::time::Instant::now();
+        let slow = output_within(
+            Command::new("sh").args(["-c", "sleep 30"]),
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            slow.expect_err("times out").kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn windows_command_line_quoting() {
+        assert_eq!(windows_quote("task-worker"), "task-worker");
+        assert_eq!(windows_quote(""), "\"\"");
+        assert_eq!(
+            windows_quote(r"C:\Users\A B\repo"),
+            r#""C:\Users\A B\repo""#
+        );
+        assert_eq!(
+            windows_quote(r"C:\dir with space\"),
+            r#""C:\dir with space\\""#
+        );
+        assert_eq!(windows_quote(r#"say "hi""#), r#""say \"hi\"""#);
+    }
+
+    #[test]
+    fn our_programs_by_name() {
+        assert!(is_our_program("/usr/local/bin/opencode run --format json"));
+        assert!(is_our_program("OpenCode-Companion.exe"));
+        assert!(!is_our_program("C:\\Windows\\notepad.exe"));
+        // Mentioning opencode in the arguments does not make a program ours (a reused pid).
+        assert!(!is_our_program("vim /src/opencode-plugin-cc/README.md"));
+        assert!(!is_our_program("grep -r opencode ."));
+        let me = std::env::current_exe().expect("exe");
+        assert!(is_our_program(&format!(
+            "{} task-worker --job-id x",
+            me.display()
+        )));
+        let name = me
+            .file_name()
+            .expect("name")
+            .to_string_lossy()
+            .to_uppercase();
+        assert!(is_our_program(&format!("X:\\renamed\\{name}")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_within_does_not_wait_for_a_stray_pipe_holder() {
+        let started = std::time::Instant::now();
+        let out = output_within(
+            Command::new("sh").args(["-c", "echo hi; sleep 30 & exit 0"]),
+            Duration::from_secs(2),
+        )
+        .expect("probe");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(out.status.success());
+    }
+
     #[test]
     fn tasklist_rows_match_the_pid_column_only() {
         let rows = "\"System Idle Process\",\"0\",\"Services\",\"0\",\"8 K\"\r\n\
-                    \"opencode.exe\",\"1234\",\"Console\",\"1\",\"5,678 K\"\r\n";
-        assert!(tasklist_has_pid(rows, 1234));
-        assert!(!tasklist_has_pid(rows, 5));
-        assert!(!tasklist_has_pid(rows, 678));
-        assert!(!tasklist_has_pid(
-            "INFO: No tasks are running which match the specified criteria.\r\n",
-            1234
-        ));
+                    \"OpenCode-Companion.exe\",\"1234\",\"Console\",\"1\",\"5,678 K\"\r\n";
+        assert_eq!(
+            tasklist_image(rows, 1234).as_deref(),
+            Some("OpenCode-Companion.exe")
+        );
+        assert_eq!(
+            tasklist_image(rows, 0).as_deref(),
+            Some("System Idle Process")
+        );
+        assert_eq!(tasklist_image(rows, 5), None);
+        assert_eq!(tasklist_image(rows, 678), None);
+        assert_eq!(
+            tasklist_image(
+                "INFO: No tasks are running which match the specified criteria.\r\n",
+                1234
+            ),
+            None
+        );
     }
 
     #[cfg(unix)]

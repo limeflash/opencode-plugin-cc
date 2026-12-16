@@ -101,17 +101,31 @@ fn session_end(input: &Value) -> Result<()> {
         return Ok(());
     };
     let store = store_for(input);
-    for job in jobs::list(&store) {
-        if job.status.is_active() && job.session_id.as_deref() == Some(sid.as_str()) {
-            if let Err(e) = crate::cli::cancel_tree(&store, &job) {
-                eprintln!("opencode: could not cancel {}: {e:#}", job.id);
-            }
+    let mine: Vec<_> = jobs::list(&store)
+        .into_iter()
+        .filter(|job| job.status.is_active() && job.session_id.as_deref() == Some(sid.as_str()))
+        .collect();
+    // In parallel: each cancel waits up to 3 s for its tree to exit, and the hook has 10 s in all.
+    std::thread::scope(|scope| {
+        for job in &mine {
+            let store = &store;
+            scope.spawn(move || {
+                if let Err(e) = crate::cli::cancel_tree(store, job) {
+                    eprintln!("opencode: could not cancel {}: {e:#}", job.id);
+                }
+            });
         }
-    }
+    });
     Ok(())
 }
 
+/// The Stop hook's own limit in `hooks/hooks.json`. Claude Code kills the hook at that point, so the
+/// gate's run must end, by our own timeout, a margin before it.
+const STOP_HOOK_LIMIT: Duration = Duration::from_secs(900);
+const STOP_HOOK_MARGIN: Duration = Duration::from_secs(60);
+
 fn stop(input: &Value) -> Result<()> {
+    let entered = std::time::Instant::now();
     if input["stop_hook_active"].as_bool().unwrap_or(false) {
         return Ok(());
     }
@@ -153,7 +167,7 @@ fn stop(input: &Value) -> Result<()> {
         None,
         false,
     )?;
-    let r = gate_run(&mut t, &root, input);
+    let r = gate_run(&mut t, &root, input, entered);
     let (job, _) = match conclude(t, r) {
         Ok(x) => x,
         Err(e) => {
@@ -181,7 +195,12 @@ fn stop(input: &Value) -> Result<()> {
     Ok(())
 }
 
-fn gate_run(t: &mut Tracker, root: &std::path::Path, input: &Value) -> Result<Done> {
+fn gate_run(
+    t: &mut Tracker,
+    root: &std::path::Path,
+    input: &Value,
+    entered: std::time::Instant,
+) -> Result<Done> {
     let config = t.store.load().config;
     let target = git::resolve_target(root, None, Some("working-tree"))?;
     let ctx = git::collect_context(root, &target)?;
@@ -214,7 +233,12 @@ fn gate_run(t: &mut Tracker, root: &std::path::Path, input: &Value) -> Result<Do
         title: Some("opencode stop gate".into()),
         profile: Profile::ReadOnly,
         pure: config.pure_readonly,
-        timeout: Some(Duration::from_secs(900)),
+        // Counted from hook entry: collecting the diff and resolving the model come out of it too.
+        timeout: Some(
+            (STOP_HOOK_LIMIT - STOP_HOOK_MARGIN)
+                .saturating_sub(entered.elapsed())
+                .max(Duration::from_secs(1)),
+        ),
         strip_repo_env: false,
     };
     t.set_phase("running");

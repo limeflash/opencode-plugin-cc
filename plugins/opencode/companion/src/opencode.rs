@@ -25,6 +25,10 @@ pub const REPO_LOCATING_ENV: &[&str] = &[
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
     "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
 ];
 
 /// Everything needed for one `opencode run`.
@@ -264,14 +268,13 @@ impl RunOutcome {
             && !self.timed_out
     }
 
-    /// Best error text: the `error` event, else the stderr tail, else a generic message.
+    /// Best error text: the `error` event, else the end of stderr (see [`brief_stderr`]), else a
+    /// generic message.
     pub fn failure_message(&self) -> String {
         self.error
             .clone()
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                (!self.stderr_tail.trim().is_empty()).then(|| self.stderr_tail.trim().to_owned())
-            })
+            .or_else(|| brief_stderr(&self.stderr_tail))
             .unwrap_or_else(|| {
                 if self.timed_out {
                     "opencode timed out".into()
@@ -282,9 +285,97 @@ impl RunOutcome {
     }
 }
 
-/// The opencode executable: `$OPENCODE_BIN` or `opencode` on PATH.
+/// Most of stderr that becomes an error message: it reaches Claude's context and the job record, so
+/// only its end (a crash's last lines) is kept.
+const STDERR_BRIEF_BYTES: usize = 2048;
+
+/// The trimmed end of `stderr`, at most [`STDERR_BRIEF_BYTES`] and cut at a line start where one is
+/// near, prefixed with "…" when cut; `None` when blank.
+fn brief_stderr(stderr: &str) -> Option<String> {
+    let text = stderr.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.len() <= STDERR_BRIEF_BYTES {
+        return Some(text.to_owned());
+    }
+    let mut start = text.len() - STDERR_BRIEF_BYTES;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &text[start..];
+    let tail = tail.find('\n').map_or(tail, |i| &tail[i + 1..]);
+    Some(format!("…{}", tail.trim_start()))
+}
+
+/// The opencode executable: `$OPENCODE_BIN`, else `opencode` on PATH. On Windows the npm install puts
+/// a `opencode.cmd` shim on PATH; the native `opencode.exe` behind it is run directly (see
+/// [`windows_native`]), since arguments to a `.cmd` pass through `cmd.exe`, which cannot carry an
+/// arbitrary prompt safely.
 pub fn opencode_bin() -> OsString {
-    std::env::var_os(OPENCODE_BIN_ENV).unwrap_or_else(|| "opencode".into())
+    if let Some(bin) = std::env::var_os(OPENCODE_BIN_ENV) {
+        return bin;
+    }
+    #[cfg(windows)]
+    if let Some(exe) = std::env::var_os("PATH").and_then(|p| windows_native(&p)) {
+        return exe.into_os_string();
+    }
+    "opencode".into()
+}
+
+/// The opencode to run on a Windows `PATH`, in PATH order: an `opencode.exe` (scoop, choco, a manual
+/// install), or for an `opencode.cmd` shim (npm, pnpm, yarn) the `.exe` it launches. A shim whose
+/// target cannot be found is used only when no later PATH entry has a native exe: arguments to a
+/// `.cmd` pass through `cmd.exe`, which refuses or mangles prompts with quotes, `%` or newlines.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn windows_native(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    let mut first_shim = None;
+    for dir in std::env::split_paths(path) {
+        let exe = dir.join("opencode.exe");
+        if exe.is_file() {
+            return Some(exe);
+        }
+        let shim = dir.join("opencode.cmd");
+        if !shim.is_file() {
+            continue;
+        }
+        let npm_layout = ["node_modules", "opencode-ai", "bin", "opencode.exe"]
+            .iter()
+            .fold(dir.clone(), |p, part| p.join(part));
+        let target = std::fs::read_to_string(&shim)
+            .ok()
+            .and_then(|text| shim_target(&dir, &text))
+            .filter(|t| t.is_file())
+            .or_else(|| npm_layout.is_file().then_some(npm_layout));
+        if target.is_some() {
+            return target;
+        }
+        first_shim.get_or_insert(shim);
+    }
+    first_shim
+}
+
+/// The `.exe` a cmd shim launches: its first quoted path ending in `opencode.exe`, with the shim's own
+/// directory (`%dp0%`, `%~dp0`) substituted.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn shim_target(dir: &std::path::Path, text: &str) -> Option<PathBuf> {
+    let quoted = text
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .find(|q| q.to_ascii_lowercase().ends_with("opencode.exe"))?;
+    let Some(rest) = ["%dp0%", "%~dp0"]
+        .iter()
+        .find_map(|var| quoted.strip_prefix(var))
+    else {
+        // An absolute path: Windows reads it as written.
+        return Some(PathBuf::from(quoted));
+    };
+    Some(
+        rest.split(['\\', '/'])
+            .filter(|part| !part.is_empty())
+            .fold(dir.to_path_buf(), |p, part| p.join(part)),
+    )
 }
 
 /// The full argv after the executable, for `spec` (exposed for tests and logs).
@@ -326,8 +417,9 @@ pub fn build_args(spec: &RunSpec, agent_name: Option<&str>) -> Vec<OsString> {
     }
     args.push("--dir".into());
     args.push(spec.dir.as_os_str().to_owned());
-    args.push("--".into());
-    args.push(spec.prompt.clone().into());
+    // The prompt goes to stdin (see `run_with`), not argv: a review prompt with an inline diff passes
+    // Windows' 32 767-character command line and Linux's 128 KiB per argument, and argv is readable by
+    // every local user through `ps`.
     args
 }
 
@@ -404,7 +496,7 @@ fn run_with(
     let mut cmd = Command::new(opencode_bin());
     cmd.args(build_args(spec, agent.as_deref()))
         .current_dir(&spec.dir)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env(crate::permissions::CONFIG_CONTENT_ENV, config);
@@ -413,16 +505,32 @@ fn run_with(
             cmd.env_remove(key);
         }
     }
-    crate::process::new_group(&mut cmd);
+    // opencode stays in our process group, so Ctrl-C or a timeout signal sent to the group reaches it
+    // too; `kill_tree` walks the descendants itself and needs no group of its own.
+    crate::process::no_console_window(&mut cmd);
     let mut child = cmd.spawn()?;
     let pid = child.id();
+    // opencode reads a piped stdin to its end before it starts (verified with 1.19.6). A writer thread,
+    // so a prompt larger than the pipe buffer cannot block us; an early exit just ends the write.
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let prompt = spec.prompt.clone();
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let _ = stdin.write_all(prompt.as_bytes());
+    });
     let (tx, rx) = std::sync::mpsc::channel();
     let stdout = child.stdout.take().expect("piped stdout");
     let out_tx = tx.clone();
     std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
-            if out_tx.send(Feed::Line(line)).is_err() {
+        // Bytes, not `lines()`: one line that is not UTF-8 must not end the reading.
+        let mut r = BufReader::new(stdout);
+        let mut line = Vec::new();
+        while r.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            let text = String::from_utf8_lossy(&line)
+                .trim_end_matches(['\n', '\r'])
+                .to_owned();
+            line.clear();
+            if out_tx.send(Feed::Line(text)).is_err() {
                 return;
             }
         }
@@ -453,6 +561,8 @@ fn run_with(
     // When opencode itself exited; a surviving grandchild (an MCP server, say) may still hold the
     // pipes open, so EOF is not awaited forever.
     let mut exited: Option<Instant> = None;
+    // stdout closed: no more events, but opencode may still be running (and must still be timed).
+    let mut stdout_closed = false;
     let mut sink = EventSink::default();
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
@@ -474,13 +584,18 @@ fn run_with(
                 let since = failing.map_or_else(Instant::now, |(_, t)| t);
                 failing = Some((message, since));
             }
-            Ok(Feed::Eof) | Err(RecvTimeoutError::Disconnected) => break,
+            Ok(Feed::Eof) => stdout_closed = true,
             Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                stdout_closed = true;
+                std::thread::sleep(Duration::from_millis(250));
+            }
         }
         if exited.is_none() && child.try_wait().is_ok_and(|s| s.is_some()) {
             exited = Some(Instant::now());
         }
-        if exited.is_some_and(|at| at.elapsed() >= PIPE_GRACE) {
+        if exited.is_some() && stdout_closed || exited.is_some_and(|at| at.elapsed() >= PIPE_GRACE)
+        {
             break;
         }
         match &stopped {
@@ -538,13 +653,11 @@ fn run_with(
         }
         None => {
             if error.is_none() && status.as_ref().is_some_and(|s| !s.success()) {
-                error = Some(if let Some(message) = provider {
-                    message
-                } else if stderr_tail.trim().is_empty() {
-                    "opencode failed".into()
-                } else {
-                    stderr_tail.trim().into()
-                });
+                error = Some(
+                    provider
+                        .or_else(|| brief_stderr(&stderr_tail))
+                        .unwrap_or_else(|| "opencode failed".into()),
+                );
             }
         }
     }
@@ -565,10 +678,11 @@ fn run_with(
 
 /// `opencode --version`, trimmed; `None` if opencode cannot be run.
 pub fn version() -> Option<String> {
-    let out = Command::new(opencode_bin())
-        .arg("--version")
-        .output()
-        .ok()?;
+    let out = crate::process::output_within(
+        Command::new(opencode_bin()).arg("--version"),
+        Duration::from_secs(30),
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -612,7 +726,7 @@ mod tests {
         let _guard = LOCK.lock().expect("lock");
         let dir = tempfile::tempdir().expect("tempdir");
         let bin = dir.path().join("fake");
-        std::fs::write(&bin, "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\nprintf '%s' \"$OPENCODE_CONFIG_CONTENT\" > config\nprintf '%s\\n' '{\"type\":\"text\",\"part\":{\"messageID\":\"m\",\"text\":\"ok\"}}'\n").expect("script");
+        std::fs::write(&bin, "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\ncat > prompt\nprintf '%s' \"$OPENCODE_CONFIG_CONTENT\" > config\nprintf '%s\\n' '{\"type\":\"text\",\"part\":{\"messageID\":\"m\",\"text\":\"ok\"}}'\n").expect("script");
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         let old = std::env::var_os(OPENCODE_BIN_ENV);
         std::env::set_var(OPENCODE_BIN_ENV, &bin);
@@ -681,11 +795,133 @@ mod tests {
         let args = std::fs::read_to_string(dir.path().join("args")).expect("args");
         assert!(args.contains("--agent\nocc-ro-"));
         assert!(args.contains("--print-logs\n--log-level\nERROR\n"));
-        assert!(args.ends_with("--\n-prompt\n"));
+        assert!(
+            !args.contains("-prompt"),
+            "the prompt is not in argv: {args}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("prompt")).expect("prompt"),
+            "-prompt"
+        );
+        // Far past any command-line limit: still delivered whole.
+        std::fs::write(&bin, "#!/bin/sh\ncat > prompt\nprintf '%s\\n' '{\"type\":\"text\",\"part\":{\"messageID\":\"m\",\"text\":\"ok\"}}'\n").expect("script");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::env::set_var(OPENCODE_BIN_ENV, &bin);
+        let mut big = spec.clone();
+        big.prompt = "x".repeat(300 * 1024);
+        let answer = run(&big, &mut |_| {}).map(|o| o.answer);
+        std::env::remove_var(OPENCODE_BIN_ENV);
+        assert_eq!(answer.expect("big run"), "ok");
+        assert_eq!(
+            std::fs::metadata(dir.path().join("prompt"))
+                .expect("prompt")
+                .len(),
+            300 * 1024
+        );
         let config: Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("config")).expect("config"))
                 .expect("json");
         assert_eq!(config["permission"]["bash"], "deny");
+    }
+
+    #[test]
+    fn windows_lookup_prefers_the_native_exe() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (empty, npm, scoop) = (
+            root.path().join("e"),
+            root.path().join("npm"),
+            root.path().join("s"),
+        );
+        for d in [&empty, &npm, &scoop] {
+            std::fs::create_dir_all(d).expect("dir");
+        }
+        let path = |dirs: &[&PathBuf]| std::env::join_paths(dirs.iter()).expect("path");
+        assert_eq!(windows_native(&path(&[&empty])), None);
+        // npm shim without the package (unusual install): the shim itself.
+        std::fs::write(npm.join("opencode.cmd"), "@echo off").expect("shim");
+        assert_eq!(
+            windows_native(&path(&[&empty, &npm])),
+            Some(npm.join("opencode.cmd"))
+        );
+        // npm shim with the package: the native exe behind it.
+        let native = npm.join("node_modules").join("opencode-ai").join("bin");
+        std::fs::create_dir_all(&native).expect("dir");
+        std::fs::write(native.join("opencode.exe"), "").expect("exe");
+        assert_eq!(
+            windows_native(&path(&[&npm])),
+            Some(native.join("opencode.exe"))
+        );
+        // An earlier PATH entry wins; within one directory the .exe beats the shim.
+        std::fs::write(scoop.join("opencode.exe"), "").expect("exe");
+        assert_eq!(
+            windows_native(&path(&[&scoop, &npm])),
+            Some(scoop.join("opencode.exe"))
+        );
+        std::fs::write(npm.join("opencode.exe"), "").expect("exe");
+        assert_eq!(
+            windows_native(&path(&[&npm])),
+            Some(npm.join("opencode.exe"))
+        );
+    }
+
+    #[test]
+    fn windows_lookup_follows_shims_and_skips_broken_ones() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (broken, pnpm, store, later) = (
+            root.path().join("broken"),
+            root.path().join("pnpm"),
+            root.path().join("store"),
+            root.path().join("later"),
+        );
+        for d in [&broken, &pnpm, &store, &later] {
+            std::fs::create_dir_all(d).expect("dir");
+        }
+        let path = |dirs: &[&PathBuf]| std::env::join_paths(dirs.iter()).expect("path");
+        // A pnpm-style shim pointing elsewhere through %~dp0.
+        let exe = store.join("opencode-ai").join("bin").join("opencode.exe");
+        std::fs::create_dir_all(exe.parent().expect("parent")).expect("dir");
+        std::fs::write(&exe, "").expect("exe");
+        std::fs::write(
+            pnpm.join("opencode.cmd"),
+            "@SETLOCAL\r\n@\"%~dp0\\..\\store\\opencode-ai\\bin\\opencode.exe\" %*\r\n",
+        )
+        .expect("shim");
+        let found = windows_native(&path(&[&pnpm])).expect("found");
+        assert_eq!(
+            std::fs::canonicalize(found).expect("canon"),
+            std::fs::canonicalize(&exe).expect("canon")
+        );
+        // A shim whose target is missing loses to a native exe later on PATH...
+        std::fs::write(
+            broken.join("opencode.cmd"),
+            "@\"%dp0%\\gone\\opencode.exe\" %*",
+        )
+        .expect("shim");
+        std::fs::write(later.join("opencode.exe"), "").expect("exe");
+        assert_eq!(
+            windows_native(&path(&[&broken, &later])),
+            Some(later.join("opencode.exe"))
+        );
+        // ...and is the last resort when there is none.
+        assert_eq!(
+            windows_native(&path(&[&broken])),
+            Some(broken.join("opencode.cmd"))
+        );
+        assert_eq!(
+            shim_target(&broken, r#""C:\tools\opencode.exe" %*"#),
+            Some(PathBuf::from(r"C:\tools\opencode.exe"))
+        );
+    }
+
+    #[test]
+    fn stderr_brief_keeps_the_end() {
+        assert_eq!(brief_stderr(" \n "), None);
+        assert_eq!(brief_stderr("boom\n").as_deref(), Some("boom"));
+        let long: String = (0..400).map(|i| format!("línea {i}\n")).collect();
+        let brief = brief_stderr(&long).expect("brief");
+        assert!(brief.len() <= STDERR_BRIEF_BYTES + "…".len());
+        assert!(brief.starts_with("…línea "), "{brief}");
+        assert!(brief.ends_with("línea 399"));
     }
 
     #[test]

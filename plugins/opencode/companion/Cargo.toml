@@ -1,6 +1,6 @@
 [package]
 name = "opencode-companion"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.89"
 description = "Runtime behind the opencode plugin for Claude Code: runs opencode read-only or with writes, tracks jobs, reviews diffs."
@@ -16,6 +16,14 @@ path = "src/lib.rs"
 name = "opencode-companion"
 path = "src/main.rs"
 
+# Test double for the opencode CLI used by the integration tests on every platform. Not shipped:
+# release builds and the launcher build `--bin opencode-companion` only.
+[[bin]]
+name = "fake-opencode"
+path = "tests/support/fake_opencode.rs"
+test = false
+doc = false
+
 [dependencies]
 anyhow = "1"
 hex = "0.4"
@@ -28,6 +36,13 @@ time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32", default-features = false, features = ["signal", "process"] }
+
+# The crate is its own workspace, with Cargo.lock beside it: Claude Code installs only plugins/opencode,
+# and the launcher's fallback build must stay locked and optimised there too.
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
 
 [lints.rust]
 unsafe_code = "forbid"

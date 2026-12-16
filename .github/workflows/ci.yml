@@ -25,9 +25,42 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+        with:
+          workspaces: plugins/opencode/companion
+      - name: fmt, clippy, test
+        working-directory: plugins/opencode/companion
+        shell: bash
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+      # The launcher as Claude Code runs it: POSIX sh (Git Bash on Windows), fresh data dir.
+      - name: launcher downloads the release binary
+        shell: bash
+        run: |
+          v=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' plugins/opencode/.claude-plugin/plugin.json | head -1)
+          if ! curl -fsIL -o /dev/null "https://github.com/${{ github.repository }}/releases/tag/v$v"; then
+            echo "v$v is not released yet; skipping the download check"; exit 0
+          fi
+          unset OPENCODE_COMPANION_BIN
+          export CLAUDE_PLUGIN_DATA="$RUNNER_TEMP/dl"
+          sh plugins/opencode/scripts/companion help | grep -q adversarial-review
+          ls -a "$CLAUDE_PLUGIN_DATA/bin/$v"
+          # Downloaded for this platform, not quietly built from source; nothing left behind.
+          test ! -e "$CLAUDE_PLUGIN_DATA/build"
+          test ! -e "$CLAUDE_PLUGIN_DATA/bin/$v/.download"
+          test ! -e "$CLAUDE_PLUGIN_DATA/bin/$v/.install.lock"
+          # Second run: straight from the cache.
+          sh plugins/opencode/scripts/companion help | grep -q adversarial-review
+      - name: launcher builds from source when no release matches
+        shell: bash
+        run: |
+          plugin="$RUNNER_TEMP/plugin"
+          cp -R plugins/opencode "$plugin"
+          sed -i.bak 's/"version": *"[^"]*"/"version": "0.0.0-ci"/' "$plugin/.claude-plugin/plugin.json"
+          unset OPENCODE_COMPANION_BIN
+          CLAUDE_PLUGIN_DATA="$RUNNER_TEMP/build" sh "$plugin/scripts/companion" help | grep -q adversarial-review
+          ls "$RUNNER_TEMP/build/bin/0.0.0-ci"
 
   plugin:
     runs-on: ubuntu-latest

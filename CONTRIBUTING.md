@@ -18,14 +18,19 @@ Thanks for helping. Issues and pull requests are welcome.
 ## Working on the companion
 
 ```bash
+cd plugins/opencode/companion
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+The crate is its own Cargo workspace, `Cargo.lock` included: Claude Code installs only `plugins/opencode`,
+and the launcher's build from source needs the lock file there.
+
 - No `unsafe` (`unsafe_code = "forbid"`), no `unwrap()` outside tests, no new dependency without a reason.
 - Every behaviour change comes with a test. Integration tests in `companion/tests/cli.rs` drive the real
-  binary against `tests/fake-opencode`, which is selected with `OPENCODE_BIN` and scripted through
+  binary against the `fake-opencode` test double (`tests/support/fake_opencode.rs`, a Rust binary, so
+  they run on Windows too), selected with `OPENCODE_BIN` and scripted through
   environment variables.
 - If you rely on how opencode behaves, verify it against a real opencode and note it in `DESIGN.md`
   with the version you checked.
@@ -33,11 +38,11 @@ cargo test
 To try a local build inside Claude Code, point the launcher at it:
 
 ```bash
-cargo build --release
+cargo build --release --manifest-path plugins/opencode/companion/Cargo.toml --bin opencode-companion
 ```
 
 ```bash
-export OPENCODE_COMPANION_BIN="$PWD/target/release/opencode-companion"
+export OPENCODE_COMPANION_BIN="$PWD/plugins/opencode/companion/target/release/opencode-companion"
 ```
 
 ## Pull requests

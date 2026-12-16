@@ -302,23 +302,35 @@ pub fn spawn_worker(store: &Store, job: &mut Job) -> anyhow::Result<()> {
 
 /// Kill the job's process tree, mark it cancelled (record + summary + log). Error if not active.
 pub fn cancel(store: &Store, job: &Job) -> anyhow::Result<Job> {
-    anyhow::ensure!(
-        job.status.is_active(),
-        "Job {} is not running (status: {}).",
-        job.id,
-        serde_json::to_value(job.status)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_default()
-    );
-    // Mark first: a worker that is finishing right now then cannot overwrite the cancellation.
+    let not_running = |status: Status| {
+        anyhow::anyhow!(
+            "Job {} is not running (status: {}).",
+            job.id,
+            serde_json::to_value(status)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default()
+        )
+    };
+    if !job.status.is_active() {
+        return Err(not_running(job.status));
+    }
+    // Mark first: a worker that is finishing right now then cannot overwrite the cancellation. The
+    // check is repeated under the lock: `job` may be a snapshot from before the worker completed.
     let mark = |j: &mut Job| {
-        j.status = Status::Cancelled;
-        j.phase = Some("cancelled".into());
-        j.error = Some("Cancelled by user.".into());
-        j.completed_at = Some(crate::now_rfc3339());
+        if j.status.is_active() {
+            j.status = Status::Cancelled;
+            j.phase = Some("cancelled".into());
+            j.error = Some("Cancelled by user.".into());
+            j.completed_at = Some(crate::now_rfc3339());
+        }
     };
     let marked = store.update_job(&job.id, mark)?;
+    if let Some(current) = &marked {
+        if current.status != Status::Cancelled {
+            return Err(not_running(current.status));
+        }
+    }
     let pid = marked.as_ref().and_then(|j| j.pid).or(job.pid);
     match pid {
         Some(pid) if crate::process::looks_like_ours(pid) => {
@@ -459,5 +471,39 @@ mod tests {
             job.id
         );
         assert!(resolve(&jobs, "missing", |_| true).is_err());
+    }
+
+    #[test]
+    fn cancel_does_not_overwrite_a_finished_job() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = Store {
+            workspace: tmp.path().join("ws"),
+            dir: tmp.path().join("state"),
+            prefs_file: tmp.path().join("config.json"),
+        };
+        let mut job = Job::new(Kind::Task, "x", "y", &store.workspace);
+        job.status = Status::Running;
+        store.write_job_file(&job).expect("write");
+        store.upsert_job(&job).expect("upsert");
+        // The worker completes after the canceller read its (now stale) snapshot.
+        store
+            .update_job(&job.id, |j| j.status = Status::Completed)
+            .expect("complete");
+        let err = cancel(&store, &job).expect_err("must refuse");
+        assert!(
+            err.to_string().contains("not running (status: completed)"),
+            "{err}"
+        );
+        let now = store.read_job_file(&job.id).expect("job");
+        assert_eq!(now.status, Status::Completed);
+        // An active job is cancelled.
+        let mut live = Job::new(Kind::Task, "x", "y", &store.workspace);
+        live.status = Status::Queued;
+        store.write_job_file(&live).expect("write");
+        store.upsert_job(&live).expect("upsert");
+        assert_eq!(
+            cancel(&store, &live).expect("cancel").status,
+            Status::Cancelled
+        );
     }
 }
