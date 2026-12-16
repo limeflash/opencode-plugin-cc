@@ -9,6 +9,7 @@
 - Windows:
   - the launcher accepts the downloaded binary: the checksum it computed carried a stray `\` when the
     data folder's path had backslashes (always, on Windows), so every download was refused;
+  - and unpacks it: GNU tar took the drive letter in `C:\…` for a remote host;
   - `--background` returns at once: the worker used to inherit the companion's stdout, so Claude Code
     waited for the whole job;
   - the npm `opencode.cmd` shim is followed to the real `opencode.exe`;
