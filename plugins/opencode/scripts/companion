@@ -1,0 +1,120 @@
+#!/bin/sh
+# companion — launcher for the opencode-companion Rust binary.
+#
+# Finds a binary in this order and execs it with all arguments:
+#   1. $OPENCODE_COMPANION_BIN (developer override)
+#   2. a cached binary for this plugin version in the data dir
+#   3. a prebuilt release asset for this platform, verified against its .sha256, then cached
+#   4. a local build with cargo (if cargo is installed), then cached
+# Works in sh/bash on macOS, Linux, WSL and Git Bash on Windows.
+set -eu
+
+err() { printf 'opencode-companion: %s\n' "$*" >&2; }
+
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(dirname -- "$SCRIPT_DIR")
+REPO="limeflash/opencode-plugin-cc"
+
+# Slash commands substitute ${CLAUDE_PLUGIN_ROOT} into the command text but do not always export it;
+# the binary reads prompts and the review schema from it.
+CLAUDE_PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-$ROOT}"
+export CLAUDE_PLUGIN_ROOT
+
+if [ -n "${OPENCODE_COMPANION_BIN:-}" ]; then
+  exec "$OPENCODE_COMPANION_BIN" "$@"
+fi
+
+VERSION=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+  "$ROOT/.claude-plugin/plugin.json" | head -n 1)
+[ -n "$VERSION" ] || { err "cannot read the plugin version from plugin.json"; exit 1; }
+
+EXE=""
+case "$(uname -s)" in
+  Darwin) OS=apple-darwin ;;
+  Linux) OS=unknown-linux-musl ;;
+  MINGW* | MSYS* | CYGWIN*) OS=pc-windows-msvc; EXE=".exe" ;;
+  *) OS="" ;;
+esac
+case "$(uname -m)" in
+  arm64 | aarch64) ARCH=aarch64 ;;
+  x86_64 | amd64) ARCH=x86_64 ;;
+  *) ARCH="" ;;
+esac
+TARGET=""
+[ -n "$OS" ] && [ -n "$ARCH" ] && TARGET="$ARCH-$OS"
+
+DATA="${CLAUDE_PLUGIN_DATA:-${XDG_CACHE_HOME:-$HOME/.cache}/opencode-companion}"
+BIN_DIR="$DATA/bin/$VERSION"
+BIN="$BIN_DIR/opencode-companion$EXE"
+
+if [ -x "$BIN" ]; then
+  exec "$BIN" "$@"
+fi
+
+mkdir -p "$BIN_DIR"
+
+# One installer at a time: a second command started meanwhile waits for the first.
+LOCK="$BIN_DIR/.install.lock"
+waited=0
+while ! mkdir "$LOCK" 2>/dev/null; do
+  if [ "$waited" -ge 600 ]; then
+    err "another install holds $LOCK for 10 minutes; remove it if no install is running"
+    exit 1
+  fi
+  sleep 1
+  waited=$((waited + 1))
+  [ -x "$BIN" ] && exec "$BIN" "$@"
+done
+trap 'rmdir "$LOCK" 2>/dev/null || true; rm -rf "$BIN_DIR/.download"' EXIT INT TERM
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
+  else return 1
+  fi
+}
+
+fetch() {
+  if command -v curl >/dev/null 2>&1; then curl -fsSL --retry 2 -o "$2" "$1"
+  elif command -v wget >/dev/null 2>&1; then wget -q -O "$2" "$1"
+  else return 1
+  fi
+}
+
+try_download() {
+  [ -n "$TARGET" ] || return 1
+  asset="opencode-companion-$TARGET.tar.gz"
+  base="https://github.com/$REPO/releases/download/v$VERSION"
+  tmp="$BIN_DIR/.download"
+  rm -rf "$tmp" && mkdir -p "$tmp"
+  fetch "$base/$asset" "$tmp/$asset" 2>/dev/null || return 1
+  fetch "$base/$asset.sha256" "$tmp/$asset.sha256" 2>/dev/null || { err "release has no checksum; refusing it"; return 1; }
+  want=$(cut -d' ' -f1 <"$tmp/$asset.sha256")
+  got=$(sha256_of "$tmp/$asset") || { err "no sha256 tool to verify the download"; return 1; }
+  if [ "$want" != "$got" ]; then
+    err "checksum mismatch for $asset (want $want, got $got); refusing it"
+    return 1
+  fi
+  tar -xzf "$tmp/$asset" -C "$tmp" || return 1
+  mv "$tmp/opencode-companion$EXE" "$BIN" && chmod +x "$BIN"
+}
+
+try_build() {
+  command -v cargo >/dev/null 2>&1 || return 1
+  err "building opencode-companion $VERSION from source (one time, about a minute)…"
+  cargo build --release --locked --quiet \
+    --manifest-path "$ROOT/companion/Cargo.toml" \
+    --target-dir "$DATA/build" >&2 ||
+    cargo build --release --quiet \
+      --manifest-path "$ROOT/companion/Cargo.toml" \
+      --target-dir "$DATA/build" >&2 || return 1
+  cp "$DATA/build/release/opencode-companion$EXE" "$BIN" && chmod +x "$BIN"
+}
+
+if try_download || try_build; then
+  exec "$BIN" "$@"
+fi
+
+err "no opencode-companion binary for ${TARGET:-this platform} (v$VERSION)."
+err "Install Rust (https://rustup.rs) so the plugin can build it, or set OPENCODE_COMPANION_BIN."
+exit 1

@@ -1,0 +1,29 @@
+---
+name: opencode-runtime
+description: Internal contract for calling the opencode companion runtime from the opencode-rescue subagent
+user-invocable: false
+---
+
+# opencode runtime
+
+Use only inside the `opencode:opencode-rescue` subagent.
+
+Helper:
+- `sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" task [flags] -- "<task text>"`
+
+Flags `task` understands:
+- `--write` — opencode may edit files and run commands in the repository (default for rescue).
+  Without it the run is read-only: a throwaway agent that can only read, grep, glob and list.
+- `--worktree` — with `--write`: run in an isolated git worktree on branch `opencode/<job-id>`;
+  the result explains how to merge or drop it.
+- `--resume-last` — continue the newest finished opencode session from this Claude session.
+- `--session <id>` — continue a specific opencode session.
+- `--model <provider/model|alias>`, `--effort <variant>` — only when the user asked.
+- `--background` — run as a tracked job and return its id at once.
+- `--prompt-file <path|->` — read the task text from a file or stdin.
+
+Rules:
+- One `task` call per handoff. Never call `review`, `adversarial-review`, `status`, `result` or `cancel`.
+- Strip Claude-side flags (`--background`/`--wait` from the user, `--resume`, `--fresh`, `--read-only`)
+  from the task text and map them as the subagent instructions say.
+- Do not inspect the repository or solve the task yourself. Return stdout exactly as is.

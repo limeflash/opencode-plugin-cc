@@ -5,14 +5,14 @@
     "url": "https://github.com/limeflash"
   },
   "metadata": {
-    "description": "Use the opencode CLI (75+ providers incl. GLM 5.2) from Claude Code — read-only /opencode:ask that runs opencode outside your repo.",
-    "version": "0.1.0"
+    "description": "Use opencode (75+ providers: GLM, Kimi, DeepSeek, Qwen, local models…) from Claude Code for reviews and delegated tasks.",
+    "version": "0.2.0"
   },
   "plugins": [
     {
       "name": "opencode",
-      "description": "Drive the opencode CLI from Claude Code. /opencode:ask runs a one-shot prompt read-only (opencode runs in a throwaway temp dir, never your repo) and returns the answer verbatim. Per-call model via --model; defaults to GLM 5.2. Multi-provider (opencode-go, ollama-cloud, anthropic, …).",
-      "version": "0.1.0",
+      "description": "Ask opencode, run read-only structured code reviews (balanced or adversarial), delegate work as tracked background jobs with resume, cancel and isolated worktrees, and an optional stop-time review gate. Rust runtime.",
+      "version": "0.2.0",
       "author": {
         "name": "limeflash",
         "url": "https://github.com/limeflash"

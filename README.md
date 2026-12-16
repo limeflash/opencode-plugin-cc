@@ -1,52 +1,280 @@
-# opencode-plugin-cc
+<div align="center">
 
-Use the [opencode](https://opencode.ai) CLI from **Claude Code** — one-shot
-prompts to any of opencode's 75+ providers (including **GLM 5.2**), read-only,
-without leaving your editor.
+# opencode for Claude Code
 
-> **Status: early (M0).** One working command, `/opencode:ask`. Read-only,
-> dogfooded on GLM 5.2. The architecture is lifted from the hardened
-> [antigravity-plugin-cc](https://github.com/limeflash/antigravity-plugin-cc);
-> more commands are on the roadmap below.
+**Get a second opinion from any model, without leaving Claude Code.**
 
-## Install
+Ask [opencode](https://opencode.ai) questions, have it review your diff, or hand it a whole task.
+It can run read-only, in place, or in an isolated git worktree, on any provider and model opencode
+supports.
+
+[![CI](https://github.com/limeflash/opencode-plugin-cc/actions/workflows/ci.yml/badge.svg)](https://github.com/limeflash/opencode-plugin-cc/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/limeflash/opencode-plugin-cc?include_prereleases&sort=semver)](https://github.com/limeflash/opencode-plugin-cc/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](plugins/opencode/companion/Cargo.toml)
+![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
+
+[Quick start](#quick-start) · [Commands](#commands) · [How it works](#how-it-works) ·
+[Security](#security-model) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
+
+</div>
+
+---
+
+## Why
+
+- **Any model.** You can pick a different provider and model on every call. Aliases (`fast`, `glm`, …)
+  and fuzzy names (`pickle`) mean you never type a full model id twice.
+- **Reviews you can act on.** Each finding has a severity, `file:line`, confidence and a concrete
+  recommendation. The output is validated against a schema, not free text.
+- **Safe by construction.** Read-only runs get a tool allowlist that a hostile project config cannot
+  widen. Every prompt has secrets redacted before it is sent. Write tasks can run in a separate worktree.
+- **Built for long jobs.** Jobs run in the background with `/opencode:status`, `/opencode:result` and
+  `/opencode:cancel`. Status shows tokens and cost per job. A run that stalls on a provider error stops
+  with the reason instead of hanging.
+- **One native binary.** A small Rust companion with no Node runtime. It is downloaded and verified
+  automatically.
+
+## Quick start
+
+1. **Install opencode** and sign in to a provider:
+
+   ```bash
+   npm i -g opencode-ai
+   ```
+
+   ```bash
+   opencode auth login
+   ```
+
+2. **Add the plugin** in Claude Code:
+
+   ```
+   /plugin marketplace add limeflash/opencode-plugin-cc
+   /plugin install opencode@limeflash-opencode
+   ```
+
+3. **Check the setup and pick a default model:**
+
+   ```
+   /opencode:setup --default-model opencode/big-pickle
+   ```
+
+That's it. Try it:
 
 ```
-/plugin marketplace add limeflash/opencode-plugin-cc
+/opencode:review
+/opencode:ask what are the trade-offs of optimistic locking?
+/opencode:rescue --worktree fix the flaky test in tests/api.rs
 ```
 
-Requires `opencode` (`npm i -g opencode-ai`) and Node, plus at least one
-provider configured (`opencode auth login`).
+> [!NOTE]
+> On first use the plugin downloads a prebuilt companion binary for your platform and checks its
+> SHA-256. Supported platforms:
+> - macOS (arm64, x86_64)
+> - Linux (x86_64, arm64)
+> - Windows (x86_64)
+>
+> If there is no prebuilt binary for your platform, it builds one with `cargo` (Rust 1.89+). You need
+> Git for reviews and worktrees.
 
-## Use
+## Commands
+
+| Command | What it does |
+|---|---|
+| **`/opencode:review`** | Reviews your local changes. Returns structured findings: severity, `file:line`, confidence, recommendation. |
+| **`/opencode:adversarial-review`** `[focus]` | Challenges the approach, design choices and assumptions, not only the lines. |
+| **`/opencode:rescue`** `<task>` | Delegates an investigation or a fix. Writes in place by default. `--read-only` forbids writes; `--worktree` writes on a separate branch. |
+| **`/opencode:ask`** `<question>` | One-shot question in a throwaway directory, outside your repo. Attach files with `--file`. |
+| **`/opencode:status`** `[id]` | Running and recent jobs: phase, elapsed time, model, tokens, cost. |
+| **`/opencode:result`** `[id]` | The stored output of a finished job. |
+| **`/opencode:cancel`** `[id]` | Stops a background job and its whole process tree. |
+| **`/opencode:models`** `[filter]` | Models opencode can use, plus your aliases and default. |
+| **`/opencode:setup`** | Health check, default model, aliases, stop-time review gate. |
+
+<details>
+<summary><b>Common flags</b></summary>
+
+| Flag | Applies to | Meaning |
+|---|---|---|
+| `--model <m>` | all runs | `provider/model`, an alias, or a unique fragment of a model name |
+| `--effort <variant>` | ask, review, rescue | provider reasoning-effort variant |
+| `--background` / `--wait` | review, adversarial-review, rescue | run detached and check `/opencode:status`, or block until done |
+| `--base <ref>`, `--scope auto\|working-tree\|branch` | reviews | what to review; `auto` picks uncommitted changes, else the branch against its base |
+| `--resume` / `--fresh` | rescue | continue the last opencode session of this Claude session, or start over |
+| `--worktree` | rescue | isolate the change on branch `opencode/<job-id>` |
+| `--file <path>` | ask | copy a file into the sandbox for opencode to read |
+
+</details>
+
+### Models and aliases
 
 ```
-/opencode:ask What is 6 times 7?
-/opencode:ask --model glm Summarize the tradeoffs of optimistic locking
+/opencode:setup --alias fast=opencode/deepseek-v4.1-flash-free --alias glm=zai-coding-plan/glm-5.2
+/opencode:review --model fast
+/opencode:models deepseek
 ```
 
-Model aliases: `glm` → `ollama-cloud/glm-5.2` (default), `glm-go` →
-`opencode-go/glm-5.2`, or any explicit `provider/model`
-(e.g. `anthropic/claude-sonnet-5`). Run `opencode models` for the full list.
+The default model, gate model and aliases belong to **you, not the repository**. Set them once and they
+apply in every project.
 
-## Read-only guarantee
+### Stop-time review gate
 
-`/opencode:ask` runs opencode **from a throwaway temp dir** (`--dir` + cwd,
-repo-locating env stripped, `--auto` off) — opencode has no path to write into
-your repo. Verified: 0 repo changes when run from inside a git repo. opencode
-has no OS sandbox flag, so this is by-construction isolation (same tier as
-antigravity-plugin-cc on native Windows).
+```
+/opencode:setup --enable-review-gate
+```
 
-## Roadmap
+When Claude ends a turn that left uncommitted changes in this repository, opencode reviews that turn.
+If it finds a real problem, it blocks the stop and gives the reason, so Claude fixes it first.
 
-- [x] `/opencode:ask` — read-only one-shot (GLM 5.2 and any provider)
-- [ ] `/opencode:review`, `/opencode:adversarial-review` — diff review
-- [ ] `/opencode:rescue` (+ status/result/cancel) — write-capable, job-controlled
-- [ ] `/opencode:scrape`, `/opencode:doc-to-md` — read-only, SSRF/path-guarded
-- [ ] Native Windows PowerShell entry; secret-scan on the prompt; tests + CI
+The gate fails open. If opencode is missing, times out or its provider is down, the stop goes through
+with a note on stderr.
+
+## How it works
+
+```mermaid
+flowchart LR
+    CC["Claude Code<br/>/opencode:* commands, hooks"] -->|args| C["opencode-companion<br/>(Rust)"]
+    C -->|"redacted prompt<br/>permission profile"| O["opencode run<br/>--format json"]
+    O -->|JSONL events| C
+    O -.->|error log| C
+    C -->|"answer · findings · job state"| CC
+    C --- S[("plugin data<br/>config · jobs · worktrees")]
+```
+
+The companion turns each command into an `opencode run` with a permission profile and a secret-redacted
+prompt. It then reads opencode's event stream to track progress, tokens and cost, and takes the final
+answer from it. Jobs are stored per repository and written under a lock, so hooks, background workers
+and commands can run at the same time.
+
+## Security model
+
+There is no OS sandbox. The guarantees are only as strong as opencode's own permission system,
+so they are stated exactly.
+
+<details open>
+<summary><b>What each run is allowed to do</b></summary>
+
+- **Read-only runs** (ask, reviews, the gate, `rescue --read-only`) get a generated opencode agent with
+  a tool allowlist: `read`, `grep`, `glob`, `list`. Everything else is `deny`, including
+  `external_directory`.
+  - The allowlist is injected via `OPENCODE_CONFIG_CONTENT`, which outranks user and project config.
+  - It was tested against hostile configs, including a project `opencode.json` that grants `bash` or
+    redefines the agent.
+  - A plain top-level `permission` deny would **not** be enough: opencode deep-merges it with a
+    project's `allow`.
+- **Read-only runs are double-checked.** The working tree is fingerprinted before and after. If anything
+  changed, the result carries a warning listing the changed paths.
+- **Write runs** (`rescue` by default) use `--auto`, with edits and bash allowed and
+  `external_directory` denied.
+- **`--worktree`** runs on branch `opencode/<job-id>` in a separate worktree.
+  - It starts from a snapshot of your working tree: uncommitted and untracked files are included,
+    ignored files are not. Your index, files and refs are never touched.
+  - You get the exact command to apply opencode's edits. If nothing changed, the worktree and branch
+    are removed.
+
+</details>
+
+<details>
+<summary><b>Secret redaction</b></summary>
+
+Before every prompt is sent (diffs, task text, and the Claude message given to the gate), the companion
+redacts:
+- private keys;
+- AWS, GitHub, Anthropic, OpenAI, Google, Slack and Stripe keys;
+- JWTs;
+- `SECRET=…` / `password = "…"`-style assignments.
+
+The output says how many secrets were redacted and of which kinds. Files that opencode opens itself with
+its `read` tool are not redacted.
+
+</details>
+
+<details>
+<summary><b>Process control</b></summary>
+
+opencode runs in its own process group. Cancel and timeouts kill the whole tree, including grandchildren
+that left the group. A pid is only signalled if it still looks like opencode, which guards against pid
+reuse.
+
+</details>
+
+## Compared with openai/codex-plugin-cc
+
+This plugin keeps codex-plugin-cc's command set, review schema, prompts and companion-plus-subagent
+design. The table shows what it adds.
+
+| | codex-plugin-cc | **this plugin** |
+|---|:---:|:---:|
+| Reviews, adversarial reviews, rescue, background jobs | ✅ | ✅ |
+| Stop-time review gate | ✅ | ✅ |
+| Any provider and model, aliases, fuzzy names | — | ✅ |
+| Write tasks in an isolated worktree (with uncommitted work) | — | ✅ |
+| Secret redaction of everything sent | — | ✅ |
+| Tokens and cost per job | — | ✅ |
+| Provider stall detection | — | ✅ |
+| Dead workers marked failed instead of "running" forever | — | ✅ |
+| Runtime | Node | single Rust binary |
+
+## Troubleshooting
+
+<details>
+<summary><b>A run says "The model provider keeps failing …"</b></summary>
+
+opencode retries provider errors silently: spent quota, expired key, outage. The companion shows the
+error as it happens and stops after 2 minutes with no progress. To fix it, check the provider with
+`opencode providers list`, or use another model (`--model`, `/opencode:setup --default-model`).
+
+</details>
+
+<details>
+<summary><b>opencode uses a model I did not choose</b></summary>
+
+If you have set no default model, opencode uses its own default from `~/.config/opencode`. Run
+`/opencode:setup --default-model <provider/model>`. `/opencode:models` lists what is available.
+
+</details>
+
+<details>
+<summary><b>"opencode not found"</b></summary>
+
+Install opencode with `npm i -g opencode-ai` and make sure it is on `PATH`. Alternatively, point
+`OPENCODE_BIN` at the executable.
+
+</details>
+
+<details>
+<summary><b>Where is my data?</b></summary>
+
+| Path under `$CLAUDE_PLUGIN_DATA` | Contents |
+|---|---|
+| `config.json` | default model, gate model, aliases, model-list cache |
+| `state/<repo>-<hash>/state.json` | review-gate switch, job summaries |
+| `state/<repo>-<hash>/jobs/` | full job records and progress logs |
+| `state/<repo>-<hash>/worktrees/` | `--worktree` checkouts |
+| `bin/<version>/` | the companion binary |
+
+</details>
+
+## Development
+
+```bash
+cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo test
+```
+
+The crate lives in [`plugins/opencode/companion`](plugins/opencode/companion):
+- no `unsafe`;
+- unit tests per module;
+- integration tests that drive the real binary against a scripted fake opencode.
+
+Set `OPENCODE_COMPANION_BIN` to use your local build. CI runs on Linux, macOS and Windows, and a `v*` tag
+publishes release binaries for every platform.
+
+See [DESIGN.md](DESIGN.md) for the full specification and the verified opencode behaviour it relies on,
+and [CONTRIBUTING.md](CONTRIBUTING.md) to get started.
 
 ## Credits
 
-Architecture and (planned) hardened guard libs are adapted from
-[limeflash/antigravity-plugin-cc](https://github.com/limeflash/antigravity-plugin-cc).
-Built on [sst/opencode](https://github.com/sst/opencode). MIT.
+The review schema, prompts and command design are adapted from
+[openai/codex-plugin-cc](https://github.com/openai/codex-plugin-cc) (Apache-2.0, see [NOTICE](NOTICE)).
+Built on [opencode](https://github.com/anomalyco/opencode). Released under the [MIT license](LICENSE).

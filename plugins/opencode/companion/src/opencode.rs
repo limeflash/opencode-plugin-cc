@@ -1,0 +1,705 @@
+//! Running `opencode run --format json` and turning its JSONL event stream into a [`RunOutcome`].
+//!
+//! Event facts (verified against opencode 1.19.6, see DESIGN.md §1): the answer is the text of the
+//! LAST assistant message that produced text; `step_finish` carries tokens and cost; `error` carries
+//! `error.data.message`; unknown event types are ignored.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+
+use crate::permissions::Profile;
+
+/// Env var overriding the opencode executable (tests point it at a fake).
+pub const OPENCODE_BIN_ENV: &str = "OPENCODE_BIN";
+
+/// Env vars that point tools at a repository; removed for runs outside the repo (`ask`).
+pub const REPO_LOCATING_ENV: &[&str] = &[
+    "CLAUDE_PROJECT_DIR",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+];
+
+/// Everything needed for one `opencode run`.
+#[derive(Debug, Clone)]
+pub struct RunSpec {
+    /// Directory opencode runs in: passed as `--dir` and used as the child's cwd.
+    pub dir: PathBuf,
+    pub prompt: String,
+    pub model: Option<String>,
+    /// Passed as `--variant` (reasoning effort).
+    pub variant: Option<String>,
+    /// Ignored for [`Profile::ReadOnly`], which always uses its own throwaway agent.
+    pub agent: Option<String>,
+    /// Continue this opencode session (`-s`).
+    pub session: Option<String>,
+    pub title: Option<String>,
+    pub profile: Profile,
+    /// Add `--pure` (no external opencode plugins).
+    pub pure: bool,
+    /// Kill the process tree and report `timed_out` after this long.
+    pub timeout: Option<Duration>,
+    /// Strip [`REPO_LOCATING_ENV`] from the child's environment.
+    pub strip_repo_env: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Tokens {
+    pub total: u64,
+    pub input: u64,
+    pub output: u64,
+    pub reasoning: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub tool: String,
+    /// `completed` or `error` (as reported by opencode).
+    pub status: String,
+    /// Short human summary: `title`, else the key input (`filePath`, `command`, `pattern`, `url`).
+    pub summary: String,
+    pub error: Option<String>,
+}
+
+/// One progress notification, emitted as events arrive.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Progress {
+    Started {
+        session_id: String,
+    },
+    Tool(ToolCall),
+    StepFinished {
+        reason: String,
+        tokens: u64,
+        cost: f64,
+    },
+    Text {
+        preview: String,
+    },
+    Error {
+        message: String,
+    },
+    /// The model provider failed and opencode is retrying (from its error log, not a JSON event).
+    ProviderRetry {
+        message: String,
+    },
+    /// A stdout line that was not a JSON event.
+    Noise(String),
+}
+
+impl Progress {
+    /// One-line log form, e.g. `read src/main.rs`, `bash: cargo test`, `step finished (stop) 11.2k tok`.
+    pub fn log_line(&self) -> String {
+        match self {
+            Self::Started { session_id } => format!("session {session_id}"),
+            Self::Tool(t) => format!("{} {}", t.tool, t.summary),
+            Self::StepFinished { reason, tokens, .. } => {
+                format!("step finished ({reason}) {tokens} tok")
+            }
+            Self::Text { preview } => preview.clone(),
+            Self::Error { message } => format!("error: {message}"),
+            Self::ProviderRetry { message } => {
+                format!("model provider error, opencode is retrying: {message}")
+            }
+            Self::Noise(line) => line.clone(),
+        }
+    }
+}
+
+/// Accumulated state of one run. Feed it stdout lines in order.
+#[derive(Debug, Clone, Default)]
+pub struct EventSink {
+    pub session_id: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+    /// Paths from completed `write`/`edit`/`patch` calls, deduplicated, in first-seen order.
+    pub touched_files: Vec<String>,
+    pub tokens: Tokens,
+    pub cost: f64,
+    pub steps: u32,
+    pub error: Option<String>,
+    pub last_finish_reason: Option<String>,
+    answer_message: Option<String>,
+    answer: String,
+}
+
+impl EventSink {
+    /// Parse one stdout line; returns the progress it produced, if any. Never panics on bad input.
+    pub fn feed(&mut self, line: &str) -> Option<Progress> {
+        let v: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => return Some(Progress::Noise(line.to_owned())),
+        };
+        let id = v["sessionID"].as_str();
+        let started = if self.session_id.is_none() {
+            id.map(|id| {
+                self.session_id = Some(id.into());
+                Progress::Started {
+                    session_id: id.into(),
+                }
+            })
+        } else {
+            None
+        };
+        let p = &v["part"];
+        let string = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        match v["type"].as_str().unwrap_or("") {
+            "text" => {
+                let text = string(&p["text"]);
+                if text.is_empty() {
+                    return started;
+                }
+                let id = string(&p["messageID"]);
+                if self.answer_message.as_ref() != Some(&id) {
+                    self.answer.clear();
+                    self.answer_message = Some(id);
+                }
+                self.answer.push_str(&text);
+                Some(Progress::Text { preview: text })
+            }
+            "tool_use" => {
+                let state = &p["state"];
+                let input = &state["input"];
+                let tool = string(&p["tool"]);
+                let status = string(&state["status"]);
+                let summary = state["title"]
+                    .as_str()
+                    .or_else(|| {
+                        ["filePath", "path", "command", "pattern", "url"]
+                            .iter()
+                            .find_map(|k| input[*k].as_str())
+                    })
+                    .unwrap_or("")
+                    .to_owned();
+                if status == "completed" && ["write", "edit", "patch"].contains(&tool.as_str()) {
+                    if let Some(path) = input["filePath"]
+                        .as_str()
+                        .or_else(|| input["path"].as_str())
+                    {
+                        if !self.touched_files.iter().any(|x| x == path) {
+                            self.touched_files.push(path.into());
+                        }
+                    }
+                }
+                let call = ToolCall {
+                    tool,
+                    status,
+                    summary,
+                    error: state["error"].as_str().map(str::to_owned),
+                };
+                self.tool_calls.push(call.clone());
+                Some(Progress::Tool(call))
+            }
+            "step_finish" => {
+                let t = &p["tokens"];
+                let num = |v: &Value| v.as_u64().unwrap_or(0);
+                let total = num(&t["total"]);
+                self.tokens.total += total;
+                self.tokens.input += num(&t["input"]);
+                self.tokens.output += num(&t["output"]);
+                self.tokens.reasoning += num(&t["reasoning"]);
+                self.tokens.cache_read += num(&t["cache"]["read"]);
+                self.tokens.cache_write += num(&t["cache"]["write"]);
+                let cost = p["cost"].as_f64().unwrap_or(0.0);
+                self.cost += cost;
+                self.steps += 1;
+                let reason = string(&p["reason"]);
+                self.last_finish_reason = Some(reason.clone());
+                Some(Progress::StepFinished {
+                    reason,
+                    tokens: total,
+                    cost,
+                })
+            }
+            "error" => {
+                let message = v["error"]["data"]["message"]
+                    .as_str()
+                    .or_else(|| v["error"]["name"].as_str())
+                    .unwrap_or("opencode error")
+                    .to_owned();
+                self.error = Some(message.clone());
+                Some(Progress::Error { message })
+            }
+            _ => started,
+        }
+    }
+
+    /// Text of the last assistant message that produced text.
+    pub fn answer(&self) -> &str {
+        &self.answer
+    }
+}
+
+/// Result of a finished (or killed) run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RunOutcome {
+    pub session_id: Option<String>,
+    pub answer: String,
+    pub error: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+    pub touched_files: Vec<String>,
+    pub tokens: Tokens,
+    pub cost: f64,
+    pub steps: u32,
+    pub exit_code: Option<i32>,
+    /// Last 64 KiB of stderr.
+    pub stderr_tail: String,
+    pub timed_out: bool,
+}
+
+impl RunOutcome {
+    /// True when opencode exited 0, produced an answer and reported no error.
+    pub fn succeeded(&self) -> bool {
+        self.exit_code == Some(0)
+            && self.error.is_none()
+            && !self.answer.is_empty()
+            && !self.timed_out
+    }
+
+    /// Best error text: the `error` event, else the stderr tail, else a generic message.
+    pub fn failure_message(&self) -> String {
+        self.error
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                (!self.stderr_tail.trim().is_empty()).then(|| self.stderr_tail.trim().to_owned())
+            })
+            .unwrap_or_else(|| {
+                if self.timed_out {
+                    "opencode timed out".into()
+                } else {
+                    "opencode failed".into()
+                }
+            })
+    }
+}
+
+/// The opencode executable: `$OPENCODE_BIN` or `opencode` on PATH.
+pub fn opencode_bin() -> OsString {
+    std::env::var_os(OPENCODE_BIN_ENV).unwrap_or_else(|| "opencode".into())
+}
+
+/// The full argv after the executable, for `spec` (exposed for tests and logs).
+/// Shape: `run --format json --print-logs --log-level ERROR [--pure] [-m M] [--variant V] [--agent A]
+/// [-s S] [--auto] [--title T] --dir D -- <prompt>`. The error log on stderr is the only place
+/// opencode reports a provider failure it keeps retrying (see [`provider_error`]).
+pub fn build_args(spec: &RunSpec, agent_name: Option<&str>) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
+        "run",
+        "--format",
+        "json",
+        "--print-logs",
+        "--log-level",
+        "ERROR",
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    if spec.pure {
+        args.push("--pure".into());
+    }
+    for (flag, value) in [
+        ("-m", spec.model.as_deref()),
+        ("--variant", spec.variant.as_deref()),
+        ("--agent", agent_name),
+        ("-s", spec.session.as_deref()),
+    ] {
+        if let Some(value) = value {
+            args.push(flag.into());
+            args.push(value.into());
+        }
+    }
+    if spec.profile == Profile::Write {
+        args.push("--auto".into());
+    }
+    if let Some(title) = &spec.title {
+        args.push("--title".into());
+        args.push(title.into());
+    }
+    args.push("--dir".into());
+    args.push(spec.dir.as_os_str().to_owned());
+    args.push("--".into());
+    args.push(spec.prompt.clone().into());
+    args
+}
+
+/// The message of an opencode `stream error` log line (a model-provider failure opencode retries
+/// silently in `run` mode, e.g. a spent quota or an expired key), without the `AI_…Error: ` prefix.
+pub fn provider_error(log_line: &str) -> Option<String> {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"error\.error="((?:[^"\\]|\\.)*)""#).expect("valid regex")
+    });
+    if !log_line.contains("level=ERROR") || !log_line.contains(r#"message="stream error""#) {
+        return None;
+    }
+    let raw = RE
+        .captures(log_line)?
+        .get(1)?
+        .as_str()
+        .replace(r#"\""#, "\"");
+    let message = match raw.split_once(": ") {
+        Some((kind, rest)) if kind.starts_with("AI_") && kind.ends_with("Error") => rest,
+        _ => raw.as_str(),
+    };
+    Some(message.trim().to_owned()).filter(|m| !m.is_empty())
+}
+
+/// How long to keep reading after opencode exited or was killed before giving up on EOF.
+const PIPE_GRACE: Duration = Duration::from_secs(5);
+
+/// How long a run may go without progress after a provider error before it is stopped.
+pub const PROVIDER_STALL: Duration = Duration::from_secs(120);
+
+/// Run opencode to completion, streaming progress. The child gets its own process group, stdin null,
+/// `OPENCODE_CONFIG_CONTENT` from [`crate::permissions::config_content`], and is killed as a tree on
+/// timeout, or when the model provider keeps failing with no progress for [`PROVIDER_STALL`].
+/// Returns `Err` only when the process could not be started.
+pub fn run(spec: &RunSpec, on_progress: &mut dyn FnMut(&Progress)) -> anyhow::Result<RunOutcome> {
+    run_with(spec, PROVIDER_STALL, on_progress)
+}
+
+enum Feed {
+    Line(String),
+    Provider(String),
+    Eof,
+}
+
+/// Why the run was stopped by us.
+enum Stop {
+    Timeout,
+    Stalled(String),
+}
+
+fn run_with(
+    spec: &RunSpec,
+    stall: Duration,
+    on_progress: &mut dyn FnMut(&Progress),
+) -> anyhow::Result<RunOutcome> {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Instant;
+
+    let agent = if spec.profile == Profile::ReadOnly {
+        if spec.agent.is_some() {
+            eprintln!("Ignoring requested agent for read-only run");
+        }
+        Some(crate::permissions::readonly_agent_name())
+    } else {
+        spec.agent.clone()
+    };
+    let config = crate::permissions::config_content(
+        spec.profile,
+        std::env::var(crate::permissions::CONFIG_CONTENT_ENV)
+            .ok()
+            .as_deref(),
+        agent.as_deref(),
+    );
+    let mut cmd = Command::new(opencode_bin());
+    cmd.args(build_args(spec, agent.as_deref()))
+        .current_dir(&spec.dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env(crate::permissions::CONFIG_CONTENT_ENV, config);
+    if spec.strip_repo_env {
+        for key in REPO_LOCATING_ENV {
+            cmd.env_remove(key);
+        }
+    }
+    crate::process::new_group(&mut cmd);
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stdout = child.stdout.take().expect("piped stdout");
+    let out_tx = tx.clone();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if out_tx.send(Feed::Line(line)).is_err() {
+                return;
+            }
+        }
+        let _ = out_tx.send(Feed::Eof);
+    });
+    let stderr = child.stderr.take().expect("piped stderr");
+    let reader = std::thread::spawn(move || {
+        let mut r = BufReader::new(stderr);
+        let mut tail = Vec::new();
+        let mut line = Vec::new();
+        while r.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            if let Some(message) = provider_error(&String::from_utf8_lossy(&line)) {
+                let _ = tx.send(Feed::Provider(message));
+            }
+            tail.append(&mut line);
+            if tail.len() > 65536 {
+                tail.drain(..tail.len() - 65536);
+            }
+        }
+        String::from_utf8_lossy(&tail).into_owned()
+    });
+
+    let started = Instant::now();
+    let mut last_progress = started;
+    // The latest provider error not followed by progress, and when the first of that streak came.
+    let mut failing: Option<(String, Instant)> = None;
+    let mut stopped: Option<(Stop, Instant)> = None;
+    // When opencode itself exited; a surviving grandchild (an MCP server, say) may still hold the
+    // pipes open, so EOF is not awaited forever.
+    let mut exited: Option<Instant> = None;
+    let mut sink = EventSink::default();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(Feed::Line(line)) => {
+                if let Some(p) = sink.feed(&line) {
+                    if !matches!(p, Progress::Noise(_)) {
+                        last_progress = Instant::now();
+                        failing = None;
+                    }
+                    on_progress(&p);
+                }
+            }
+            Ok(Feed::Provider(message)) => {
+                if failing.as_ref().map(|(m, _)| m) != Some(&message) {
+                    on_progress(&Progress::ProviderRetry {
+                        message: message.clone(),
+                    });
+                }
+                let since = failing.map_or_else(Instant::now, |(_, t)| t);
+                failing = Some((message, since));
+            }
+            Ok(Feed::Eof) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if exited.is_none() && child.try_wait().is_ok_and(|s| s.is_some()) {
+            exited = Some(Instant::now());
+        }
+        if exited.is_some_and(|at| at.elapsed() >= PIPE_GRACE) {
+            break;
+        }
+        match &stopped {
+            None => {
+                let stop = if spec.timeout.is_some_and(|t| started.elapsed() >= t) {
+                    Some(Stop::Timeout)
+                } else {
+                    failing
+                        .as_ref()
+                        .filter(|(_, since)| {
+                            since.elapsed() >= stall && last_progress.elapsed() >= stall
+                        })
+                        .map(|(m, _)| Stop::Stalled(m.clone()))
+                };
+                if let Some(stop) = stop {
+                    crate::process::kill_tree(pid, Duration::ZERO);
+                    stopped = Some((stop, Instant::now()));
+                }
+            }
+            // Something outside the process tree may still hold the pipe: do not wait for it forever.
+            Some((_, at)) if at.elapsed() >= PIPE_GRACE => break,
+            Some(_) => {}
+        }
+    }
+    if stopped.is_some() {
+        crate::process::kill_tree(pid, Duration::ZERO);
+    }
+    let status = child.wait().ok();
+    // Same reason: give the stderr reader a moment, but never block on a pipe someone else holds.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !reader.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stderr_tail = if reader.is_finished() {
+        reader.join().unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let provider = failing.map(|(m, _)| m);
+    let mut error = sink.error;
+    let timed_out = matches!(stopped, Some((Stop::Timeout, _)));
+    match stopped.map(|(s, _)| s) {
+        Some(Stop::Stalled(message)) => {
+            error = Some(format!(
+                "The model provider keeps failing and opencode made no progress for {}s: {message}",
+                stall.as_secs()
+            ));
+        }
+        Some(Stop::Timeout) => {
+            if let Some(message) = provider {
+                error.get_or_insert(format!(
+                    "opencode timed out while the model provider was failing: {message}"
+                ));
+            }
+        }
+        None => {
+            if error.is_none() && status.as_ref().is_some_and(|s| !s.success()) {
+                error = Some(if let Some(message) = provider {
+                    message
+                } else if stderr_tail.trim().is_empty() {
+                    "opencode failed".into()
+                } else {
+                    stderr_tail.trim().into()
+                });
+            }
+        }
+    }
+    Ok(RunOutcome {
+        session_id: sink.session_id,
+        answer: sink.answer,
+        error,
+        tool_calls: sink.tool_calls,
+        touched_files: sink.touched_files,
+        tokens: sink.tokens,
+        cost: sink.cost,
+        steps: sink.steps,
+        exit_code: status.and_then(|s| s.code()),
+        stderr_tail,
+        timed_out,
+    })
+}
+
+/// `opencode --version`, trimmed; `None` if opencode cannot be run.
+pub fn version() -> Option<String> {
+    let out = Command::new(opencode_bin())
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fixtures() {
+        let mut sink = EventSink::default();
+        for line in include_str!("../tests/fixtures/tool-then-answer.jsonl").lines() {
+            sink.feed(line);
+        }
+        assert_eq!(sink.answer(), "42");
+        assert_eq!(
+            sink.session_id.as_deref(),
+            Some("ses_d808869ecffesn9zNhUhIb2SBa")
+        );
+        assert_eq!(sink.tool_calls.len(), 1);
+        assert_eq!(sink.steps, 2);
+        let mut sink = EventSink::default();
+        for line in include_str!("../tests/fixtures/api-error.jsonl").lines() {
+            sink.feed(line);
+        }
+        assert!(sink.error.expect("error").contains("was retired"));
+        let mut sink = EventSink::default();
+        for line in include_str!("../tests/fixtures/write-and-bash.jsonl").lines() {
+            sink.feed(line);
+        }
+        sink.feed(r#"{"type":"tool_use","part":{"tool":"write","state":{"status":"completed","input":{"filePath":"hello.txt"}}}}"#);
+        assert_eq!(sink.touched_files, ["hello.txt"]);
+        assert!(matches!(sink.feed("noise"), Some(Progress::Noise(_))));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn run_fake() {
+        use std::os::unix::fs::PermissionsExt;
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().expect("lock");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("fake");
+        std::fs::write(&bin, "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\nprintf '%s' \"$OPENCODE_CONFIG_CONTENT\" > config\nprintf '%s\\n' '{\"type\":\"text\",\"part\":{\"messageID\":\"m\",\"text\":\"ok\"}}'\n").expect("script");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let old = std::env::var_os(OPENCODE_BIN_ENV);
+        std::env::set_var(OPENCODE_BIN_ENV, &bin);
+        let spec = RunSpec {
+            dir: dir.path().into(),
+            prompt: "-prompt".into(),
+            model: None,
+            variant: None,
+            agent: None,
+            session: None,
+            title: None,
+            profile: Profile::ReadOnly,
+            pure: true,
+            timeout: Some(Duration::from_secs(2)),
+            strip_repo_env: true,
+        };
+        let result = run(&spec, &mut |_| {}).expect("run");
+        std::fs::write(&bin, "#!/bin/sh\nsleep 10\n").expect("script");
+        let mut slow = spec.clone();
+        slow.timeout = Some(Duration::from_millis(50));
+        let started = std::time::Instant::now();
+        assert!(run(&slow, &mut |_| {}).expect("timeout run").timed_out);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // A provider that keeps failing: one step of progress, then only error-log lines.
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"step_start\",\"sessionID\":\"ses_x\",\"part\":{}}'\n\
+             while :; do echo 'timestamp=t level=ERROR message=\"stream error\" error.error=\"AI_APICallError: Free usage limit reached.\"' >&2; sleep 0.05; done\n",
+        )
+        .expect("script");
+        let mut stalling = spec.clone();
+        stalling.timeout = Some(Duration::from_secs(20));
+        let mut retries = 0;
+        let started = std::time::Instant::now();
+        let stalled = run_with(&stalling, Duration::from_millis(300), &mut |p| {
+            retries += usize::from(matches!(p, Progress::ProviderRetry { .. }));
+        })
+        .expect("stall run");
+        assert!(started.elapsed() < Duration::from_secs(10), "stopped early");
+        assert!(!stalled.timed_out);
+        assert_eq!(retries, 1, "a repeated error is reported once");
+        let message = stalled.failure_message();
+        assert!(message.contains("Free usage limit reached."), "{message}");
+        // opencode exits but leaves a background child holding stdout and stderr open.
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nsleep 30 &\nprintf '%s\\n' '{\"type\":\"text\",\"part\":{\"messageID\":\"m\",\"text\":\"done\"}}'\nexit 0\n",
+        )
+        .expect("script");
+        let mut held = spec.clone();
+        held.timeout = None;
+        let started = std::time::Instant::now();
+        let outcome = run(&held, &mut |_| {}).expect("held run");
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "did not wait for the stray holder"
+        );
+        assert_eq!(outcome.answer, "done");
+        assert!(outcome.succeeded());
+        if let Some(old) = old {
+            std::env::set_var(OPENCODE_BIN_ENV, old);
+        } else {
+            std::env::remove_var(OPENCODE_BIN_ENV);
+        }
+        assert_eq!(result.answer, "ok");
+        let args = std::fs::read_to_string(dir.path().join("args")).expect("args");
+        assert!(args.contains("--agent\nocc-ro-"));
+        assert!(args.contains("--print-logs\n--log-level\nERROR\n"));
+        assert!(args.ends_with("--\n-prompt\n"));
+        let config: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("config")).expect("config"))
+                .expect("json");
+        assert_eq!(config["permission"]["bash"], "deny");
+    }
+
+    #[test]
+    fn provider_error_lines() {
+        let line = r#"timestamp=2026-12-16T17:41:20.072Z level=ERROR run=d4 message="stream error" providerID=opencode error.error="AI_APICallError: Free usage limit reached. See \"go\"""#;
+        assert_eq!(
+            provider_error(line).as_deref(),
+            Some(r#"Free usage limit reached. See "go""#)
+        );
+        assert_eq!(
+            provider_error(r#"level=ERROR message="stream error" error.error="boom""#).as_deref(),
+            Some("boom")
+        );
+        assert!(provider_error(r#"level=INFO message="stream error" error.error="x""#).is_none());
+        assert!(provider_error(r#"level=ERROR message="other" error.error="x""#).is_none());
+    }
+}

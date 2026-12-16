@@ -1,10 +1,19 @@
 {
   "name": "opencode",
-  "version": "0.1.0",
-  "description": "Use the opencode CLI from Claude Code. /opencode:ask — read-only one-shot prompt (opencode runs in a throwaway temp dir, never your repo) returned verbatim. Per-call model via --model (glm → GLM 5.2). Multi-provider (opencode-go, ollama-cloud, anthropic, …).",
+  "version": "0.2.0",
+  "description": "Use opencode from Claude Code: ask any of its 75+ providers, review your changes read-only with structured findings, or delegate tasks as tracked background jobs. Rust runtime.",
   "author": {
     "name": "limeflash",
     "url": "https://github.com/limeflash"
   },
-  "license": "MIT"
+  "homepage": "https://github.com/limeflash/opencode-plugin-cc",
+  "license": "MIT",
+  "keywords": [
+    "opencode",
+    "code-review",
+    "delegation",
+    "multi-model",
+    "worktree",
+    "rust"
+  ]
 }
