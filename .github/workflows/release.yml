@@ -1,0 +1,69 @@
+name: Release
+
+# Push a tag vX.Y.Z (matching plugin.json) to build the companion for every platform and publish
+# opencode-companion-<target>.tar.gz + .sha256 — the assets scripts/companion downloads and verifies.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, zig: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, zig: true }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: matrix.zig
+        run: pip3 install ziglang && cargo install --locked cargo-zigbuild
+      - name: build
+        shell: bash
+        run: |
+          if [ "${{ matrix.zig }}" = "true" ]; then
+            cargo zigbuild --release --locked --target ${{ matrix.target }} -p opencode-companion
+          else
+            cargo build --release --locked --target ${{ matrix.target }} -p opencode-companion
+          fi
+      - name: package
+        shell: bash
+        run: |
+          exe=opencode-companion
+          case "${{ matrix.target }}" in *windows*) exe=opencode-companion.exe ;; esac
+          asset=opencode-companion-${{ matrix.target }}.tar.gz
+          tar -C target/${{ matrix.target }}/release -czf "$asset" "$exe"
+          if command -v sha256sum >/dev/null; then sha256sum "$asset" > "$asset.sha256"; else shasum -a 256 "$asset" > "$asset.sha256"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: opencode-companion-*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: tag matches plugin version
+        run: |
+          v=$(python3 -c 'import json;print(json.load(open("plugins/opencode/.claude-plugin/plugin.json"))["version"])')
+          test "v$v" = "${GITHUB_REF_NAME}"
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

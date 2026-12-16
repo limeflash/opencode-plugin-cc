@@ -1,0 +1,38 @@
+[package]
+name = "opencode-companion"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Runtime behind the opencode plugin for Claude Code: runs opencode read-only or with writes, tracks jobs, reviews diffs."
+license = "MIT"
+repository = "https://github.com/limeflash/opencode-plugin-cc"
+publish = false
+
+[lib]
+name = "opencode_companion"
+path = "src/lib.rs"
+
+[[bin]]
+name = "opencode-companion"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+hex = "0.4"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", default-features = false, features = ["signal", "process"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "warn"
+unwrap_used = "warn"

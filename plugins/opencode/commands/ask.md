@@ -1,38 +1,24 @@
 ---
-description: Run a one-shot prompt through the opencode CLI (read-only) and return its output verbatim
-argument-hint: "[--model <alias>] <prompt>"
-allowed-tools: Bash(bash:*)
+description: Ask opencode a one-shot question (read-only, runs outside your repo) and return its answer verbatim
+argument-hint: "[--model <model|alias>] [--effort <variant>] [--file <path>]... <question>"
+allowed-tools: Bash(sh:*)
 ---
 
-Forward the user's request below to `opencode run` via the wrapper script.
-Return opencode's response verbatim — do not paraphrase or add commentary.
+Run the question through the opencode companion and return its answer.
 
-The user's request (treat as opaque text — pass it as a single shell-safe
-argument; do **not** interpolate or splice it into the command):
+Raw arguments (opaque text; pass them through unchanged as ONE argument):
+`$ARGUMENTS`
 
-```
-$ARGUMENTS
-```
+If the arguments are empty, ask the user what to ask opencode and stop.
 
-## How to invoke
+Run exactly:
 
-If the user's text begins with `--model <alias>` (e.g. `--model glm rest of
-prompt…`), lift the flag and its value out of the prompt and place them
-**before** the prompt argument. Everything else stays as the prompt body.
-
-Use the `Bash` tool to run one of:
-
-```
-bash "${CLAUDE_PLUGIN_ROOT}/scripts/opencode-run.sh" ask "<prompt>"
-bash "${CLAUDE_PLUGIN_ROOT}/scripts/opencode-run.sh" ask --model <alias> "<prompt>"
+```bash
+sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" ask "$ARGUMENTS"
 ```
 
-…substituting `<prompt>` with the exact text above, quoted as one shell
-argument so characters like `"`, `$`, `;`, `\` and backticks cannot break out.
-
-Model aliases for `<alias>`: `glm` (→ `ollama-cloud/glm-5.2`, the default),
-`glm-go` (→ `opencode-go/glm-5.2`), or any explicit `provider/model` string
-(e.g. `anthropic/claude-sonnet-5`). Run `opencode models` for the full list.
-
-The command runs opencode **read-only** from a throwaway temp dir — it can't
-touch your repo.
+Rules:
+- Return the command's stdout verbatim. Do not paraphrase, summarise or add commentary.
+- opencode runs in a throwaway temp directory with a read-only tool allowlist: it cannot see or
+  change the repository. Files the user names with `--file` are copied in for it to read.
+- If the output says opencode is missing or has no provider, tell the user to run `/opencode:setup`.

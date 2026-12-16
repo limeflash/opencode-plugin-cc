@@ -1,5 +1,13 @@
 # opencode-plugin-cc — research & design spec
 
+> **Historical (M0 research, opencode 1.17).** Superseded by [DESIGN.md](DESIGN.md), which is the
+> current specification and records behaviour re-verified on opencode 1.19. Two claims below turned
+> out wrong and are corrected inline:
+> - Omitting `--auto` does **not** make a run read-only; opencode still runs write and bash tools.
+>   Read-only now uses a generated agent with a tool allowlist (DESIGN.md §4).
+> - The answer is not the concatenation of all `text` events, only the text of the last assistant
+>   message.
+
 **Goal.** A Claude Code plugin that drives the **opencode** CLI (`sst/opencode`)
 the same way `agy` (antigravity-plugin-cc) drives the Antigravity CLI: read-only
 `/opencode:ask` / `review` / `adversarial-review` / `scrape` / `doc-to-md`, plus a
@@ -197,13 +205,14 @@ Same shape as agy (`/opencode:` namespace):
 ---
 
 ## 8. Open questions — RESOLVED (verified live on opencode 1.17.20)
-1. ✅ `--format json` = **JSONL**, one event/line. Answer = concat `part.text`
-   from `{type:"text"}` events. `{type:"step_finish"}` carries `reason:"stop"` +
+1. ✅ `--format json` = **JSONL**, one event/line. Answer = ~~concat `part.text`
+   from `{type:"text"}` events~~ the text of the last `messageID` only. `{type:"step_finish"}` carries `reason:"stop"` +
    tokens/cost; `{type:"error"}` carries `error.data.message`. Capture is ~1 line.
 2. ✅ **No** `--excludedTools`/`--allowedTools` flag. Tool restriction is the
-   `permission` config in opencode.json. **`--auto` defaults FALSE** → writes are
-   not auto-approved without it. Read-only = temp-dir (`--dir`) + no `--auto`;
-   `permission` deny is belt-and-suspenders (confirm keys per version).
+   `permission` config in opencode.json. ~~**`--auto` defaults FALSE** → writes are
+   not auto-approved without it.~~ **Wrong (re-verified on 1.19):** without `--auto`
+   opencode still wrote files and ran bash. A top-level `permission` deny is also not
+   enough (project config deep-merges `allow` over it); see DESIGN.md §4.
 3. ✅ No non-TTY hang. `</dev/null` fine, exit 0.
 4. ✅ GLM 5.2 = **`ollama-cloud/glm-5.2`** or **`opencode-go/glm-5.2`** (also
    `ollama-cloud/glm-5`, `glm-4.7`). No Z.AI login needed if you hold opencode-go

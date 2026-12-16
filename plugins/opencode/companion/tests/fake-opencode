@@ -1,0 +1,64 @@
+#!/bin/sh
+# Fake opencode for integration tests. Behaviour chosen by $FAKE_OC_MODE.
+# Logs argv and OPENCODE_CONFIG_CONTENT to $FAKE_OC_LOG.
+case "$1" in
+  --version) echo "1.19.6"; exit 0 ;;
+  models) printf 'fake/alpha\nfake/beta-large\nother/gamma\n'; exit 0 ;;
+  providers) printf '\033[90m┌\033[0m  Credentials ~/x/auth.json\n│\n●  Fakeprov api\n│\n└  1 credentials\n'; exit 0 ;;
+esac
+
+if [ -n "$FAKE_OC_LOG" ]; then
+  {
+    echo "--- run"
+    for a in "$@"; do printf 'ARG: %s\n' "$a"; done
+    printf 'CONFIG: %s\n' "$OPENCODE_CONFIG_CONTENT"
+    printf 'CWD: %s\n' "$(pwd)"
+  } >> "$FAKE_OC_LOG"
+fi
+[ -n "$FAKE_OC_PIDFILE" ] && echo $$ > "$FAKE_OC_PIDFILE"
+
+SID=ses_fake1
+prev=""
+for a in "$@"; do
+  [ "$prev" = "-s" ] && SID="$a"
+  prev="$a"
+done
+
+MSG=0
+emit_text() { # $1 = JSON-escaped text
+  MSG=$((MSG + 1))
+  printf '{"type":"step_start","timestamp":1,"sessionID":"%s","part":{"messageID":"msg_%s","type":"step-start"}}\n' "$SID" "$MSG"
+  printf '{"type":"text","timestamp":2,"sessionID":"%s","part":{"messageID":"msg_%s","type":"text","text":"%s"}}\n' "$SID" "$MSG" "$1"
+  printf '{"type":"step_finish","timestamp":3,"sessionID":"%s","part":{"messageID":"msg_%s","reason":"stop","type":"step-finish","tokens":{"total":1500,"input":1000,"output":500,"reasoning":0,"cache":{"write":0,"read":0}},"cost":0.002}}\n' "$SID" "$MSG"
+}
+
+OK_REVIEW='{\"verdict\":\"approve\",\"summary\":\"Looks fine\",\"findings\":[],\"next_steps\":[]}'
+ATT_REVIEW='{\"verdict\":\"needs-attention\",\"summary\":\"Problem found\",\"findings\":[{\"severity\":\"high\",\"title\":\"Bad thing\",\"body\":\"It breaks\",\"file\":\"a.txt\",\"line_start\":1,\"line_end\":1,\"confidence\":0.9,\"recommendation\":\"Fix it\"}],\"next_steps\":[\"fix\"]}'
+
+case "${FAKE_OC_MODE:-answer}" in
+  answer) emit_text "fake answer" ;;
+  review-ok) emit_text "$OK_REVIEW" ;;
+  review-attention) emit_text "$ATT_REVIEW" ;;
+  stop-allow) emit_text "ALLOW: nothing wrong" ;;
+  stop-block) emit_text "BLOCK: tests are broken" ;;
+  review-bad) emit_text "this is not json" ;;
+  review-bad-then-ok)
+    n=0
+    [ -f "$FAKE_OC_STATE" ] && n=$(cat "$FAKE_OC_STATE")
+    n=$((n + 1)); echo "$n" > "$FAKE_OC_STATE"
+    if [ "$n" -eq 1 ]; then emit_text "not json at all"; else emit_text "$OK_REVIEW"; fi ;;
+  slow)
+    printf '{"type":"step_start","timestamp":1,"sessionID":"%s","part":{"messageID":"msg_1","type":"step-start"}}\n' "$SID"
+    sleep 30
+    emit_text "late answer" ;;
+  error)
+    printf '{"type":"error","timestamp":1,"sessionID":"%s","error":{"name":"APIError","data":{"message":"boom from fake","statusCode":500}}}\n' "$SID"
+    exit 1 ;;
+  write-file|modify-repo)
+    if [ "$FAKE_OC_MODE" = write-file ]; then F="$(pwd)/out.txt"; else F="$(pwd)/sneaky.txt"; fi
+    echo "written by fake" > "$F"
+    printf '{"type":"tool_use","timestamp":1,"sessionID":"%s","part":{"type":"tool","tool":"write","state":{"status":"completed","input":{"filePath":"%s"},"output":"ok"}}}\n' "$SID" "$F"
+    emit_text "wrote the file" ;;
+  *) emit_text "unknown mode" ;;
+esac
+exit 0

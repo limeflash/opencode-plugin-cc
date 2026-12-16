@@ -1,0 +1,24 @@
+---
+description: Check that opencode is installed and signed in, set the default model and aliases, and toggle the stop-time review gate
+argument-hint: '[--enable-review-gate|--disable-review-gate] [--default-model <m>] [--gate-model <m>] [--alias <name>=<provider/model>] [--unalias <name>]'
+allowed-tools: Bash(sh:*), Bash(npm:*), AskUserQuestion
+---
+
+Run:
+
+```bash
+sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" setup --json "$ARGUMENTS"
+```
+
+If the result says opencode is not installed and npm is available:
+- Use `AskUserQuestion` once: `Install opencode (Recommended)` / `Skip for now`.
+- On install, run `npm install -g opencode-ai`, then rerun the setup command above.
+
+If opencode is installed or npm is missing, do not ask about installing.
+(Without npm the user can install with `curl -fsSL https://opencode.ai/install | bash`.)
+
+Output:
+- Present the final setup report readably: readiness, opencode version and path, providers, default
+  model, aliases, review gate, actions taken, next steps.
+- If no provider is signed in, keep the guidance to run `!opencode auth login` (the `!` runs it in the
+  user's terminal; never ask for or handle API keys yourself).

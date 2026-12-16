@@ -1,0 +1,46 @@
+name: Bug report
+description: Something in the plugin or the companion does not work as expected.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The command you ran and what you saw. Paste the output (redact anything private).
+      placeholder: "/opencode:review --base main → …"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: Job details
+      description: If a job was involved, the output of `/opencode:status <job-id>` (it includes the last log lines).
+      render: markdown
+  - type: input
+    id: plugin
+    attributes:
+      label: Plugin version
+      placeholder: "0.2.0"
+    validations:
+      required: true
+  - type: input
+    id: opencode
+    attributes:
+      label: opencode version
+      description: Output of `opencode --version`.
+      placeholder: "1.19.6"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: OS
+      options: [macOS, Linux, Windows, WSL]
+    validations:
+      required: true
