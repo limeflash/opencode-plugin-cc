@@ -98,9 +98,11 @@ if [ -x "$BIN" ]; then
   exec "$BIN" "$@"
 fi
 
+# Hash from stdin: with a file name, GNU sha256sum escapes a name containing backslashes and prefixes
+# the line with "\", which on Windows (C:\Users\…) made every download look tampered with.
 sha256_of() {
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
-  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum <"$1" | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 <"$1" | cut -d' ' -f1
   else return 1
   fi
 }
@@ -122,6 +124,7 @@ try_download() {
   fetch "$base/$asset" "$tmp/$asset" 2>/dev/null || return 1
   fetch "$base/$asset.sha256" "$tmp/$asset.sha256" 2>/dev/null || { err "release has no checksum; refusing it"; return 1; }
   want=$(cut -d' ' -f1 <"$tmp/$asset.sha256")
+  want=${want#\\}
   got=$(sha256_of "$tmp/$asset") || { err "no sha256 tool to verify the download"; return 1; }
   if [ "$want" != "$got" ]; then
     err "checksum mismatch for $asset (want $want, got $got); refusing it"
