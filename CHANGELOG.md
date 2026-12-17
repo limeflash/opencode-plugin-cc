@@ -4,6 +4,10 @@
 
 ### Added
 
+- `/opencode:rescue --fork` (`task --fork` with `--resume-last` or `--session`): continue a copy of the
+  previous opencode session, leaving the original as it was.
+- With opencode 2.x, ask, reviews and the stop gate create archived sessions, so they stay out of your
+  opencode session list (they can still be continued with `opencode -s`).
 - opencode 2.x support, alongside 1.x: the companion reads the version and uses `--standalone`,
   `model#variant`, lower-case log levels and `auth list` with 2.x. Without `--standalone` a 2.x run went
   through the shared background service, which ignores the companion's read-only agent.

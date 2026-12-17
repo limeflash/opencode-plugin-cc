@@ -74,7 +74,7 @@ Exit codes: 0 ok; 1 runtime failure; 2 usage error; 3 opencode missing; 4 review
 | `ask [--model M] [--effort E] [--file PATH]… <prompt>` | one-shot, read-only, **outside the repo** (temp dir) |
 | `review [--base REF] [--scope auto\|working-tree\|branch] [--model M] [--effort E] [--background]` | balanced review of local git changes, read-only, structured |
 | `adversarial-review [same] [focus…]` | challenge review, read-only, structured |
-| `task [--write] [--worktree] [--resume-last\|--resume\|--session ID\|--fresh] [--model M] [--effort E] [--agent A] [--background] [--prompt-file F] [prompt…]` | delegate work; stdin read if piped and no prompt |
+| `task [--write] [--worktree] [--resume-last\|--resume\|--session ID\|--fresh] [--fork] [--model M] [--effort E] [--agent A] [--background] [--prompt-file F] [prompt…]` | delegate work; stdin read if piped and no prompt |
 | `task-worker --job-id ID` | internal: runs a queued background job |
 | `task-resume-candidate` | JSON: is there a resumable session for this Claude session |
 | `status [job-id] [--all] [--wait] [--timeout-ms N]` | jobs table / one job |
@@ -150,6 +150,10 @@ from 2.x; unreadable counts as 1). What changed, *verified on 2.5.1*:
 - `--log-level` takes lower case (`error`); with `--print-logs` the server still logs at INFO, so lines
   below WARN are not kept for error messages.
 - `providers list` is gone: `auth list` prints `name  credential  source` columns.
+- `run --archived` creates the session archived (`time.archived` set), hidden from opencode's session
+  lists but still continued by `-s` (it stays archived). Used for ask, reviews and the stop gate, not for
+  tasks, which the user may want to find again. `--fork` (also in 1.x) continues a copy of `-s <id>`:
+  `task --fork` with `--resume-last`/`--session`.
 - The JSON event stream is unchanged (`step_start`, `text`, `tool_use`, `step_finish`); an `error` event
   carries `error.message` (1.x: `error.data.message`).
 

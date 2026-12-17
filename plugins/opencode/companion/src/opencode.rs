@@ -52,6 +52,12 @@ pub struct RunSpec {
     pub timeout: Option<Duration>,
     /// Strip [`REPO_LOCATING_ENV`] from the child's environment.
     pub strip_repo_env: bool,
+    /// opencode 2: create the session archived (`--archived`), out of the user's session lists, for
+    /// throwaway runs (ask, reviews, the stop gate). It can still be continued with `-s`. Ignored by 1.x,
+    /// which has no such flag.
+    pub archived: bool,
+    /// Fork `session` and continue the copy (`--fork`), leaving the original untouched.
+    pub fork: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -423,6 +429,12 @@ pub fn build_args(spec: &RunSpec, agent_name: Option<&str>, major: u32) -> Vec<O
             args.push(flag.into());
             args.push(value.into());
         }
+    }
+    if spec.fork && spec.session.is_some() {
+        args.push("--fork".into());
+    }
+    if spec.archived && v2 {
+        args.push("--archived".into());
     }
     if spec.profile == Profile::Write {
         args.push("--auto".into());
@@ -804,6 +816,8 @@ mod tests {
             pure: true,
             timeout: None,
             strip_repo_env: false,
+            archived: true,
+            fork: true,
         }
     }
 
@@ -816,7 +830,7 @@ mod tests {
         assert_eq!(
             args.join(" "),
             "run --format json --print-logs --log-level ERROR --pure -m zai/glm-5 --variant high \
-             --agent ro -s ses_1 --title t --dir /repo"
+             --agent ro -s ses_1 --fork --title t --dir /repo"
         );
     }
 
@@ -829,7 +843,7 @@ mod tests {
         assert_eq!(
             args.join(" "),
             "run --standalone --format json --print-logs --log-level error -m zai/glm-5#high \
-             --agent ro -s ses_1 --title t"
+             --agent ro -s ses_1 --fork --archived --title t"
         );
         let mut no_model = spec_for_args();
         no_model.model = None;
@@ -913,6 +927,8 @@ mod tests {
             pure: true,
             timeout: Some(Duration::from_secs(2)),
             strip_repo_env: true,
+            archived: false,
+            fork: false,
         };
         let result = run(&spec, &mut |_| {}).expect("run");
         std::fs::write(&bin, "#!/bin/sh\nsleep 10\n").expect("script");

@@ -102,6 +102,7 @@ That's it. Try it:
 | `--background` / `--wait` | review, adversarial-review, rescue | run detached and check `/opencode:status`, or block until done |
 | `--base <ref>`, `--scope auto\|working-tree\|branch` | reviews | what to review; `auto` picks uncommitted changes, else the branch against its base |
 | `--resume` / `--fresh` | rescue | continue the last opencode session of this Claude session, or start over |
+| `--fork` | rescue | continue a copy of the last session (try another way; the original stays as it was) |
 | `--worktree` | rescue | isolate the change on branch `opencode/<job-id>` |
 | `--file <path>` | ask | copy a file into the sandbox for opencode to read |
 
@@ -149,7 +150,9 @@ and commands can run at the same time.
 
 It works with opencode 1.x and 2.x and picks the right flags for each. With 2.x every run gets its own
 private server (`--standalone`): the shared background service would not apply the companion's
-permission profile, and the plugin never starts that service or leaves it running.
+permission profile, and the plugin never starts that service or leaves it running. Throwaway runs (ask,
+reviews, the stop gate) are created archived, so they stay out of opencode's session list; they can still
+be continued with `opencode -s <id>`.
 
 ## Security model
 

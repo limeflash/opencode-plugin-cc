@@ -525,6 +525,40 @@ fn works_with_opencode_2() {
     assert_eq!(r.code, 0, "{}", r.stderr);
     let t = run(&["task", "--write", "say hi"], "answer");
     assert_eq!(t.code, 0, "{}", t.stderr);
+    // Throwaway runs are archived with 2.x; tasks are not.
+    let log = env.log();
+    let runs: Vec<&str> = log.split("--- run\n").filter(|r| !r.is_empty()).collect();
+    assert!(
+        runs.iter().any(|r| r.contains("ARG: --archived\n")),
+        "{log}"
+    );
+    assert!(
+        !runs.last().expect("task run").contains("ARG: --archived\n"),
+        "{log}"
+    );
+}
+
+#[test]
+fn fork_continues_a_copy_and_needs_a_session() {
+    let env = Env::new();
+    let first = env.run(&["task", "look around"], "answer");
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    let f = env.run(
+        &["task", "--resume-last", "--fork", "try another way"],
+        "answer",
+    );
+    assert_eq!(f.code, 0, "{}", f.stderr);
+    let log = env.log();
+    let last = log.rsplit("--- run\n").next().unwrap_or("");
+    assert!(
+        last.contains("ARG: --fork\n") && last.contains("ARG: -s\n"),
+        "{last}"
+    );
+    assert!(
+        !last.contains("--archived"),
+        "opencode 1 has no --archived: {last}"
+    );
+    assert_eq!(env.run(&["task", "--fork", "x"], "answer").code, 2);
 }
 
 #[test]

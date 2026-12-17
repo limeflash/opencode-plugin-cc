@@ -20,6 +20,7 @@ Flags `task` understands:
   the result explains how to merge or drop it.
 - `--resume-last` — continue the newest finished opencode session from this Claude session.
 - `--session <id>` — continue a specific opencode session.
+- `--fork` — with `--resume-last` or `--session`: continue a copy of that session, not the session itself.
 - `--model <provider/model|alias>`, `--effort <variant>` — only when the user asked.
 - `--background` — run as a tracked job and return its id at once.
 - `--prompt-file <path|->` — read the task text from a file or stdin.

@@ -240,6 +240,8 @@ fn gate_run(
                 .max(Duration::from_secs(1)),
         ),
         strip_repo_env: false,
+        archived: true,
+        fork: false,
     };
     t.set_phase("running");
     let outcome = opencode::run(&spec, &mut |p| t.progress(p))?;

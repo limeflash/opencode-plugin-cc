@@ -29,6 +29,8 @@ Forwarding rules:
   continues earlier opencode work ("continue", "keep going", "apply the top fix", "dig deeper") → add
   `--resume-last`, unless the main thread said there is no resume candidate or passed `--fresh`
   (then never add it).
+- `--fork` → add `--resume-last --fork` (continue a copy of the previous session; the original stays
+  as it was). Not with `--fresh`.
 - `--background` / `--wait` are Claude-side controls: strip them; never pass them to `task`.
 - For a long, open-ended task where the user chose neither, add `--background` to `task` so the
   companion runs it as a tracked job and returns a job id at once. Keep small, bounded tasks in the

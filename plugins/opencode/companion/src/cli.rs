@@ -42,7 +42,7 @@ fn usage_for(sub: &str) -> &'static str {
         "ask" => "ask [--model M] [--effort E] [--file PATH]... [--no-redact] [--json] [--cwd DIR] <prompt>",
         "review" => "review [--base REF] [--scope auto|working-tree|branch] [--model M] [--effort E] [--background] [--fail-on-findings] [--no-redact] [--json] [--cwd DIR]",
         "adversarial-review" => "adversarial-review [--base REF] [--scope auto|working-tree|branch] [--model M] [--effort E] [--background] [--fail-on-findings] [--no-redact] [--json] [--cwd DIR] [focus text...]",
-        "task" => "task [--write] [--worktree] [--resume-last|--resume|--session ID|--fresh] [--model M] [--effort E] [--agent A] [--background] [--prompt-file F|-] [--no-redact] [--json] [--cwd DIR] [prompt...]",
+        "task" => "task [--write] [--worktree] [--resume-last|--resume|--session ID|--fresh] [--fork] [--model M] [--effort E] [--agent A] [--background] [--prompt-file F|-] [--no-redact] [--json] [--cwd DIR] [prompt...]",
         "task-worker" => "task-worker --job-id ID [--cwd DIR]",
         "task-resume-candidate" => "task-resume-candidate [--cwd DIR]",
         "status" => "status [job-id] [--all] [--wait] [--timeout-ms N] [--json] [--cwd DIR]",
@@ -98,6 +98,7 @@ fn spec_for(sub: &str) -> Spec {
                 "resume-last",
                 "resume",
                 "fresh",
+                "fork",
                 "background",
                 "wait",
                 "no-redact",
@@ -742,6 +743,8 @@ fn exec_ask(t: &mut Tracker, req: &TaskRequest, files: &[String]) -> Result<Done
         pure: config.pure_readonly,
         timeout: None,
         strip_repo_env: true,
+        archived: true,
+        fork: false,
     };
     let outcome = run_opencode(t, &spec)?;
     if !outcome.succeeded() {
@@ -838,6 +841,8 @@ fn exec_review(t: &mut Tracker, flavor: Flavor, req: &TaskRequest) -> Result<Don
         pure: config.pure_readonly,
         timeout: None,
         strip_repo_env: false,
+        archived: true,
+        fork: false,
     };
     let mut acc = Acc::default();
     let first = run_opencode(t, &spec)?;
@@ -918,6 +923,9 @@ fn cmd_task(rest: &[OsString]) -> Result<i32> {
     if resume && p.value("session").is_some() {
         return usage("--session conflicts with --resume-last and --resume");
     }
+    if p.flag("fork") && !resume && p.value("session").is_none() {
+        return usage("--fork needs --resume-last, --resume or --session");
+    }
     let mut prompt = p.text();
     if let Some(file) = p.value("prompt-file") {
         if !prompt.trim().is_empty() {
@@ -959,6 +967,7 @@ fn cmd_task(rest: &[OsString]) -> Result<i32> {
         write,
         worktree: worktree_flag,
         session,
+        fork: p.flag("fork"),
         redact: !p.flag("no-redact"),
         ..Default::default()
     };
@@ -1054,6 +1063,8 @@ fn exec_task(t: &mut Tracker, req: &TaskRequest) -> Result<Done> {
         pure: profile == Profile::ReadOnly && config.pure_readonly,
         timeout: None,
         strip_repo_env: false,
+        archived: false,
+        fork: req.fork,
     };
     let outcome = match run_opencode(t, &spec) {
         Ok(outcome) => outcome,

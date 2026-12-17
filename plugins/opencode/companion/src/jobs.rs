@@ -46,6 +46,8 @@ pub struct TaskRequest {
     pub worktree: bool,
     /// opencode session to continue.
     pub session: Option<String>,
+    /// Continue a fork of `session` instead of the session itself.
+    pub fork: bool,
     // review jobs
     pub base: Option<String>,
     pub scope: Option<String>,
