@@ -211,13 +211,20 @@ impl EventSink {
             "step_finish" => {
                 let t = &p["tokens"];
                 let num = |v: &Value| v.as_u64().unwrap_or(0);
-                let total = num(&t["total"]);
+                let (input, output, reasoning) =
+                    (num(&t["input"]), num(&t["output"]), num(&t["reasoning"]));
+                let (cache_read, cache_write) =
+                    (num(&t["cache"]["read"]), num(&t["cache"]["write"]));
+                // opencode 1 sends `total` (always the sum of the parts); opencode 2 sends only the parts.
+                let total = t["total"]
+                    .as_u64()
+                    .unwrap_or(input + output + reasoning + cache_read + cache_write);
                 self.tokens.total += total;
-                self.tokens.input += num(&t["input"]);
-                self.tokens.output += num(&t["output"]);
-                self.tokens.reasoning += num(&t["reasoning"]);
-                self.tokens.cache_read += num(&t["cache"]["read"]);
-                self.tokens.cache_write += num(&t["cache"]["write"]);
+                self.tokens.input += input;
+                self.tokens.output += output;
+                self.tokens.reasoning += reasoning;
+                self.tokens.cache_read += cache_read;
+                self.tokens.cache_write += cache_write;
                 let cost = p["cost"].as_f64().unwrap_or(0.0);
                 self.cost += cost;
                 self.steps += 1;
@@ -865,6 +872,15 @@ mod tests {
         let mut sink = EventSink::default();
         sink.feed(r#"{"type":"error","sessionID":"s","error":{"type":"provider.no-route","message":"Model unavailable: x/y"}}"#);
         assert_eq!(sink.error.as_deref(), Some("Model unavailable: x/y"));
+    }
+
+    #[test]
+    fn opencode_2_tokens_have_no_total() {
+        let mut sink = EventSink::default();
+        sink.feed(r#"{"type":"step_finish","sessionID":"s","part":{"reason":"tool-calls","cost":0,"tokens":{"input":2448,"output":86,"reasoning":444,"cache":{"read":10,"write":2}}}}"#);
+        sink.feed(r#"{"type":"step_finish","sessionID":"s","part":{"reason":"stop","cost":0,"tokens":{"total":100,"input":90,"output":10,"reasoning":0,"cache":{"read":0,"write":0}}}}"#);
+        assert_eq!(sink.tokens.total, 2990 + 100);
+        assert_eq!(sink.tokens.input, 2448 + 90);
     }
 
     #[test]
