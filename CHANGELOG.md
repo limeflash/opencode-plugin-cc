@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.3 — 2026-12-17
+
+### Fixed
+
+- With opencode 2.x the token count showed `0 tok`: 2.x reports only the parts (input, output,
+  reasoning, cache), not a total, so the total is now their sum.
+
 ## 0.2.2 — 2026-12-17
 
 ### Added
