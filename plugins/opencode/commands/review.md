@@ -26,22 +26,18 @@ Execution mode:
     `Wait for results` and `Run in background`.
 - Only say there is nothing to review when the relevant scope is really empty.
 
-Foreground:
+Foreground (`--wait` or chosen "Wait"):
 ```bash
-sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" review "$ARGUMENTS"
+sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" review '<arguments without --wait>'
 ```
+Pass the arguments as ONE single-quoted word (escape each `'` inside as `'\''`); never use double quotes, which would expand `$(...)`, backticks, `"` and `\` in the user's text. `--wait` is Claude-side only: drop it before forwarding.
 Return stdout verbatim. Do not fix anything it reports.
 
-Background:
-```typescript
-Bash({
-  command: `sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" review "$ARGUMENTS"`,
-  description: "opencode review",
-  run_in_background: true
-})
-```
-Do not wait for it. Tell the user: "opencode review started in the background. Check `/opencode:status` for progress."
+Background (`--background` or chosen "Run in background"): run the same command in a normal foreground
+Bash call (do NOT use `run_in_background`) with `--background` in the arguments. The companion starts its
+own tracked worker and returns a job id at once. Report the job id and tell the user:
+"opencode review started in the background. Check `/opencode:status` for progress."
 
 Notes:
-- `--wait`/`--background` stay in the arguments; the companion ignores them.
+- The companion ignores `--wait`; `--background` is handled by the companion itself.
 - For custom focus or a harder challenge, the user wants `/opencode:adversarial-review`.

@@ -37,7 +37,7 @@ supports.
 
 ## Quick start
 
-1. **Install opencode** and sign in to a provider:
+1. **Install opencode** (1.x or 2.x; the plugin detects which) and sign in to a provider:
 
    ```bash
    npm i -g opencode-ai
@@ -147,6 +147,10 @@ prompt. It then reads opencode's event stream to track progress, tokens and cost
 answer from it. Jobs are stored per repository and written under a lock, so hooks, background workers
 and commands can run at the same time.
 
+It works with opencode 1.x and 2.x and picks the right flags for each. With 2.x every run gets its own
+private server (`--standalone`): the shared background service would not apply the companion's
+permission profile, and the plugin never starts that service or leaves it running.
+
 ## Security model
 
 There is no OS sandbox. The guarantees are only as strong as opencode's own permission system,
@@ -223,7 +227,7 @@ design. The table shows what it adds.
 
 opencode retries provider errors silently: spent quota, expired key, outage. The companion shows the
 error as it happens and stops after 2 minutes with no progress. To fix it, check the provider with
-`opencode providers list`, or use another model (`--model`, `/opencode:setup --default-model`).
+`opencode auth list` (`opencode providers list` on 1.x), or use another model (`--model`, `/opencode:setup --default-model`).
 
 </details>
 

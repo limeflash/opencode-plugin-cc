@@ -17,16 +17,18 @@ Selection guidance:
 
 Forwarding rules:
 - Use exactly one `Bash` call:
-  `sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" task <flags> -- "<task text>"`
+  `sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" task <flags> -- '<task text>'` (quoting rules below)
 - Write mode by default: add `--write` unless the request has `--read-only` or only asks for review,
   diagnosis or research without edits. Never pass `--read-only` itself to `task`.
-- `--worktree` → pass it through (it needs `--write`; it runs opencode in an isolated git worktree
-  on a new branch so the user's checkout is untouched).
+- `--worktree` → pass it through only together with `--write` (isolated git worktree on a new branch,
+  user's checkout untouched). If the run is read-only, read-only wins: drop `--worktree` (the companion
+  rejects it without `--write`) and mention that to the user in one short line after the output.
 - `--model <value>` and `--effort <value>` → pass through; they are not task text.
   Leave both unset unless the user asked for them.
 - `--resume` → add `--resume-last`. `--fresh` → do not add it. Neither, and the request clearly
   continues earlier opencode work ("continue", "keep going", "apply the top fix", "dig deeper") → add
-  `--resume-last`.
+  `--resume-last`, unless the main thread said there is no resume candidate or passed `--fresh`
+  (then never add it).
 - `--background` / `--wait` are Claude-side controls: strip them; never pass them to `task`.
 - For a long, open-ended task where the user chose neither, add `--background` to `task` so the
   companion runs it as a tracked job and returns a job id at once. Keep small, bounded tasks in the
@@ -34,9 +36,10 @@ Forwarding rules:
 - You may use the `opencode-prompting` skill to tighten the request into a better prompt. Do not
   inspect the repository, read files, grep, reason through the problem, poll status, fetch results,
   cancel jobs or summarise output.
-- Preserve the user's task text apart from stripping routing flags. Quote it as one shell argument
-  after `--` so `"`, `$`, `;` and backticks cannot break out (use a single-quoted heredoc if it
-  contains single quotes:
-  `sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" task --write --prompt-file - <<'OPENCODE_TASK' … OPENCODE_TASK`).
+- Preserve the user's task text apart from stripping routing flags. Double quotes do NOT protect `$`, backticks, `"` or `\`.
+  If the text contains any of `$`, a backtick, `"`, `\`, `'` or a newline, pass it through a
+  single-quoted heredoc, with a delimiter that does not occur in the text:
+  `sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" task --write --prompt-file - <<'OPENCODE_TASK'` …text… `OPENCODE_TASK`.
+  Otherwise use plain single quotes after `--`: `task <flags> -- 'text'`.
 - Return the companion's stdout exactly as is, with no commentary before or after.
 - If the Bash call fails or opencode cannot be invoked, return the error output as is and nothing else.

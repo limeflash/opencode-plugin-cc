@@ -152,7 +152,13 @@ pub fn run(argv: Vec<OsString>) -> i32 {
         print_all_usage(false);
         return exit::OK;
     }
-    if rest.iter().any(|a| a == "--help") {
+    // Only among the leading options: after the first word that is not an option, `--help` is part
+    // of a prompt (`task explain --help handling`).
+    if rest
+        .iter()
+        .take_while(|a| a.to_string_lossy().starts_with('-') && *a != "--")
+        .any(|a| a == "--help")
+    {
         if SUBCOMMANDS.contains(&sub.as_str()) {
             println!("usage: opencode-companion {}", usage_for(&sub));
         } else {
@@ -193,10 +199,10 @@ fn report_error(sub: &str, e: &anyhow::Error) -> i32 {
         eprintln!("error: {u}\nusage: {}", usage_for(sub));
         return exit::USAGE;
     }
-    if e.chain().any(|c| {
-        c.downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-    }) {
+    // Only a failure to start opencode itself, not any missing file (a deleted cwd, a bad TMPDIR).
+    if e.chain()
+        .any(|c| c.downcast_ref::<crate::opencode::Missing>().is_some())
+    {
         eprintln!("opencode is not installed. Run /opencode:setup.");
         return exit::OPENCODE_MISSING;
     }
@@ -343,8 +349,13 @@ impl Tracker {
             store.upsert_job(&job)?;
             job
         } else {
-            store
+            // Claimed under the state lock, and only from `queued`: a second worker for the same job
+            // (a duplicate spawn, a manual rerun) must not run it again or take over its record.
+            let job = store
                 .update_job(&job.id, |j| {
+                    if j.status != Status::Queued {
+                        return;
+                    }
                     j.status = Status::Running;
                     j.pid = Some(std::process::id());
                     j.started_at = Some(now);
@@ -352,7 +363,16 @@ impl Tracker {
                         j.log_file = Some(log_file);
                     }
                 })?
-                .ok_or_else(|| anyhow!("No job file for {}", job.id))?
+                .ok_or_else(|| anyhow!("No job file for {}", job.id))?;
+            let claimed = job.status == Status::Running && job.pid == Some(std::process::id());
+            if !claimed && job.status != Status::Cancelled {
+                bail!(
+                    "Job {} is {:?}, not queued: not running it again",
+                    job.id,
+                    job.status
+                );
+            }
+            job
         };
         store.log(&job.id, "started");
         Ok(Self {
@@ -384,16 +404,24 @@ impl Tracker {
     }
 
     pub fn progress(&mut self, p: &Progress) {
-        let mut line = p
+        let line = p
             .log_line()
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
+        // Tool summaries quote commands and paths; the log is kept on disk. Redacted before the cut,
+        // which could leave a fragment no rule recognises, and with the `tool: ` label off, so rules
+        // anchored at the start of a line see the command itself.
+        let mut line = match line.split_once(": ") {
+            Some((label, rest)) if !label.contains(' ') => {
+                format!("{label}: {}", secrets::redact(rest).text)
+            }
+            _ => secrets::redact(&line).text,
+        };
         if line.chars().count() > 200 {
             line = line.chars().take(200).collect::<String>() + "…";
         }
-        // Tool summaries quote commands and paths; the log is kept on disk.
-        self.log(&secrets::redact(&line).text);
+        self.log(&line);
         let current = self.job.phase.clone();
         match p {
             Progress::Tool(t) => self.set_phase(&t.tool.clone()),
@@ -951,6 +979,28 @@ fn cmd_task(rest: &[OsString]) -> Result<i32> {
     Ok(present(&c, &job, false))
 }
 
+/// Remove a task's fresh worktree (and branch) after a failure before opencode could work in it, and
+/// pass the error on, saying so if the removal failed.
+fn drop_worktree(
+    t: &mut Tracker,
+    wt: Option<&(PathBuf, crate::jobs::WorktreeInfo)>,
+    e: anyhow::Error,
+) -> anyhow::Error {
+    let Some((root, info)) = wt else {
+        return e;
+    };
+    match worktree::discard(root, info) {
+        Ok(()) => {
+            t.apply(|j| j.worktree = None);
+            e
+        }
+        Err(d) => e.context(format!(
+            "the worktree {} could not be removed: {d:#}",
+            info.path.display()
+        )),
+    }
+}
+
 fn exec_task(t: &mut Tracker, req: &TaskRequest) -> Result<Done> {
     let config = t.store.load().config;
     let repo = git::repo_root(&req.cwd).ok();
@@ -974,7 +1024,11 @@ fn exec_task(t: &mut Tracker, req: &TaskRequest) -> Result<Done> {
     if let Some(notice) = red.notice() {
         t.log(&notice);
     }
-    let model = resolve_model(req.model.as_deref(), &t.store)?;
+    // From here on a failure must not leave the worktree and its branch behind.
+    let model = match resolve_model(req.model.as_deref(), &t.store) {
+        Ok(model) => model,
+        Err(e) => return Err(drop_worktree(t, wt.as_ref(), e)),
+    };
     let resolved = model.clone();
     t.apply(|j| j.model = resolved);
     let profile = if req.write {
@@ -1001,7 +1055,10 @@ fn exec_task(t: &mut Tracker, req: &TaskRequest) -> Result<Done> {
         timeout: None,
         strip_repo_env: false,
     };
-    let outcome = run_opencode(t, &spec)?;
+    let outcome = match run_opencode(t, &spec) {
+        Ok(outcome) => outcome,
+        Err(e) => return Err(drop_worktree(t, wt.as_ref(), e)),
+    };
     let mut acc = Acc::default();
     acc.add(&outcome);
     let mut body = String::new();

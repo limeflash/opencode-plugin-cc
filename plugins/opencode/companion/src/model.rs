@@ -92,10 +92,14 @@ pub fn resolve(requested: Option<&str>, store: &Store) -> anyhow::Result<Resolut
 
 /// Run `opencode models` and return non-empty trimmed lines that look like `provider/model`.
 pub fn list_models() -> anyhow::Result<Vec<String>> {
-    let output = crate::process::output_within(
-        std::process::Command::new(crate::opencode::opencode_bin()).arg("models"),
-        std::time::Duration::from_secs(60),
-    )?;
+    let mut cmd = std::process::Command::new(crate::opencode::opencode_bin());
+    cmd.arg("models");
+    // opencode 2 would otherwise start its background service and leave it running.
+    if crate::opencode::cli_major() >= 2 {
+        cmd.arg("--standalone");
+    }
+    let output = crate::process::output_within(&mut cmd, std::time::Duration::from_secs(60))
+        .map_err(crate::opencode::spawn_error)?;
     anyhow::ensure!(
         output.status.success(),
         "opencode models failed: {}",

@@ -11,11 +11,15 @@ Raw arguments (opaque text; pass them through unchanged as ONE argument):
 
 If the arguments are empty, ask the user what to ask opencode and stop.
 
-Run exactly:
+Run:
 
 ```bash
-sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" ask "$ARGUMENTS"
+sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" ask '<raw arguments>'
 ```
+
+Pass the user's text as ONE argument without letting the shell touch it: wrap the whole raw argument
+string in single quotes and write every `'` inside it as `'\''` (never double quotes: `$(...)`,
+backticks, `"` and `\` would be expanded or mangled).
 
 Rules:
 - Return the command's stdout verbatim. Do not paraphrase, summarise or add commentary.

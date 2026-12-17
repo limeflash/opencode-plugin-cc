@@ -79,7 +79,25 @@ fn safe_name(name: &str) -> bool {
         && name.chars().next().is_some_and(char::is_alphabetic)
 }
 
-/// Extract provider names from `opencode providers list` output.
+/// Extract provider names from opencode 2's `auth list` output: one row per credential, columns
+/// (name, credential, source) separated by runs of spaces, e.g. `Z.AI Coding Plan  API key  stored`.
+pub fn parse_auth_list(output: &str) -> Vec<String> {
+    let clean = strip_ansi(output);
+    let gap = regex::Regex::new(r"\s{2,}|\t").expect("constant regex");
+    let mut out: Vec<String> = Vec::new();
+    for line in clean.lines() {
+        let line = line.trim();
+        let Some(name) = gap.split(line).next().map(str::trim) else {
+            continue;
+        };
+        if !line.is_empty() && name != line && safe_name(name) && !out.iter().any(|n| n == name) {
+            out.push(name.to_owned());
+        }
+    }
+    out
+}
+
+/// Extract provider names from opencode 1's `providers list` output.
 pub fn parse_providers(output: &str) -> Vec<String> {
     let clean = strip_ansi(output);
     let has_bullets = clean.contains('●');
@@ -123,14 +141,29 @@ pub fn report(store: &crate::state::Store, actions_taken: Vec<String>) -> Report
         .map(|p| p.display().to_string());
     // A PATH lookup, not `npm --version`: on Windows npm is `npm.cmd`, which `Command` does not find.
     let npm = find_in_path("npm").is_some();
+    let major = version.as_deref().map_or(1, crate::opencode::major_of);
     let providers = if version.is_some() {
+        // 2.x renamed `providers list` to `auth list`; `--standalone` keeps the probe from starting
+        // opencode's background service.
+        let args: &[&str] = if major >= 2 {
+            &["auth", "list", "--standalone"]
+        } else {
+            &["providers", "list"]
+        };
         crate::process::output_within(
-            Command::new(&bin).args(["providers", "list"]),
+            Command::new(&bin).args(args),
             std::time::Duration::from_secs(30),
         )
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| parse_providers(&String::from_utf8_lossy(&o.stdout)))
+        .map(|o| {
+            let text = String::from_utf8_lossy(&o.stdout);
+            if major >= 2 {
+                parse_auth_list(&text)
+            } else {
+                parse_providers(&text)
+            }
+        })
         .unwrap_or_default()
     } else {
         Vec::new()
@@ -166,7 +199,9 @@ pub fn report(store: &crate::state::Store, actions_taken: Vec<String>) -> Report
     }
     Report {
         ready,
-        opencode: version,
+        opencode: version
+            .as_deref()
+            .map(|v| crate::opencode::version_number(v).to_owned()),
         opencode_path: path,
         npm,
         providers,
@@ -241,6 +276,23 @@ pub fn render(report: &Report) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auth_list_of_opencode_2() {
+        let out = "Architect Inference  LIQUID_API_KEY              environment\n\
+                   ollama               API key                     stored\n\
+                   Z.AI Coding Plan     API key                     stored\n\
+                   OpenCode             Personal                    stored\n\n";
+        assert_eq!(
+            super::parse_auth_list(out),
+            [
+                "Architect Inference",
+                "ollama",
+                "Z.AI Coding Plan",
+                "OpenCode"
+            ]
+        );
+    }
+
     use super::*;
 
     #[test]

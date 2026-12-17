@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- opencode 2.x support, alongside 1.x: the companion reads the version and uses `--standalone`,
+  `model#variant`, lower-case log levels and `auth list` with 2.x. Without `--standalone` a 2.x run went
+  through the shared background service, which ignores the companion's read-only agent.
+
+### Fixed
+
+- Secrets: private keys cut off before their `END` line, `Authorization: Bearer/Basic` values, URL
+  passwords, Slack webhooks, `--api-key value` flags, `TOKEN=…` in the middle of a line, quoted secrets
+  with spaces and short `API_KEY` values are redacted. `token = session_token` in code no longer is, and a
+  token in an assignment is counted once.
+- Tool summaries in a job's log are redacted before they are cut to 200 characters.
+- A second worker for a finished job (a duplicate spawn, a manual rerun) no longer runs it again.
+- When a background worker dies, the opencode it started is stopped too, instead of going on editing.
+- A cancel can no longer bring back a job that was pruned meanwhile; a corrupt user config is kept aside
+  (`config.json.corrupt`) instead of being silently replaced.
+- Cancel no longer accepts a sibling binary (`…/opencode-companion-old`) as ours, and kills helpers
+  started during its grace period.
+- `--help` inside a prompt is prompt text; only a missing opencode is reported as "not installed".
+- A `--worktree` task that fails before opencode starts removes its worktree and branch.
+- Reviews: a repository without a local default branch compares with `origin/<branch>`; file names with
+  tabs, newlines or quotes are tracked exactly; a huge diff is no longer read whole into memory; edits
+  inside nested repositories and a root file named `HEAD` no longer hide changes from the read-only guard.
+- Worktree instructions quote paths with spaces; a sparse checkout says that uncommitted edits were left
+  out.
+- `/opencode:setup --default-model …` (and every other valued setup flag) failed with "unknown option".
+- Commands pass your text to the companion single-quoted, so `$(…)`, backticks and quotes reach opencode
+  as typed instead of being run or mangled by the shell; `/opencode:rescue` uses a quoted heredoc for such
+  text.
+- `/opencode:review --background` uses the companion's own tracked job; `/opencode:rescue` no longer adds
+  `--resume-last` when there is nothing to resume, and drops `--worktree` from a read-only run.
+- Launcher: Windows on ARM downloads the x64 binary instead of failing; concurrent first runs no longer
+  share one download folder; a stalled installer is waited for 30 s, not 5. The SessionStart hook allows
+  10 minutes, enough for a first install.
+- Release workflow: the tag is checked before the platform builds; build jobs get a read-only token.
+
 ## 0.2.1 — 2026-12-17
 
 ### Fixed

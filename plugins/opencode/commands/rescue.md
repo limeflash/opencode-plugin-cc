@@ -30,7 +30,8 @@ sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" task-resume-candidate --json
   Put continue first with ` (Recommended)` when the request reads like a follow-up ("continue",
   "keep going", "apply the top fix", "dig deeper"); otherwise put new first.
   Continue → add `--resume`; new → add `--fresh`.
-- If it reports `"available": false`, do not ask.
+- If it reports `"available": false`, do not ask; add `--fresh` to the forwarded request and tell the
+  subagent there is no resume candidate (it must not add `--resume-last`).
 
 Operating rules:
 - The subagent only forwards: one `task` call, stdout returned as is.

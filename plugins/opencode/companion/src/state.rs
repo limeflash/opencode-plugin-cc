@@ -174,10 +174,18 @@ impl Store {
         state
     }
 
-    /// `None` when the user-wide file is missing; a corrupt file reads as empty preferences.
+    /// `None` when the user-wide file is missing or corrupt. A corrupt file is first copied aside
+    /// (like `state.json`), so the default model and aliases in it can be recovered before the next
+    /// preference change rewrites it.
     fn load_prefs(&self) -> Option<Prefs> {
         let bytes = std::fs::read(&self.prefs_file).ok()?;
-        Some(serde_json::from_slice(&bytes).unwrap_or_default())
+        match serde_json::from_slice(&bytes) {
+            Ok(prefs) => Some(prefs),
+            Err(_) => {
+                let _ = quarantine(&self.prefs_file);
+                None
+            }
+        }
     }
 
     /// Exclusive lock on the user-wide preferences, shared by every workspace. Always taken after
