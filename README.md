@@ -37,7 +37,7 @@ supports.
 
 ## Quick start
 
-1. **Install opencode** and sign in to a provider:
+1. **Install opencode** (1.x or 2.x; the plugin detects which) and sign in to a provider:
 
    ```bash
    npm i -g opencode-ai
@@ -102,6 +102,7 @@ That's it. Try it:
 | `--background` / `--wait` | review, adversarial-review, rescue | run detached and check `/opencode:status`, or block until done |
 | `--base <ref>`, `--scope auto\|working-tree\|branch` | reviews | what to review; `auto` picks uncommitted changes, else the branch against its base |
 | `--resume` / `--fresh` | rescue | continue the last opencode session of this Claude session, or start over |
+| `--fork` | rescue | continue a copy of the last session (try another way; the original stays as it was) |
 | `--worktree` | rescue | isolate the change on branch `opencode/<job-id>` |
 | `--file <path>` | ask | copy a file into the sandbox for opencode to read |
 
@@ -146,6 +147,12 @@ The companion turns each command into an `opencode run` with a permission profil
 prompt. It then reads opencode's event stream to track progress, tokens and cost, and takes the final
 answer from it. Jobs are stored per repository and written under a lock, so hooks, background workers
 and commands can run at the same time.
+
+It works with opencode 1.x and 2.x and picks the right flags for each. With 2.x every run gets its own
+private server (`--standalone`): the shared background service would not apply the companion's
+permission profile, and the plugin never starts that service or leaves it running. Throwaway runs (ask,
+reviews, the stop gate) are created archived, so they stay out of opencode's session list; they can still
+be continued with `opencode -s <id>`.
 
 ## Security model
 
@@ -223,7 +230,7 @@ design. The table shows what it adds.
 
 opencode retries provider errors silently: spent quota, expired key, outage. The companion shows the
 error as it happens and stops after 2 minutes with no progress. To fix it, check the provider with
-`opencode providers list`, or use another model (`--model`, `/opencode:setup --default-model`).
+`opencode auth list` (`opencode providers list` on 1.x), or use another model (`--model`, `/opencode:setup --default-model`).
 
 </details>
 

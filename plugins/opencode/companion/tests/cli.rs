@@ -491,3 +491,147 @@ fn setup_models_and_aliases() {
     assert_eq!(a.code, 0, "{}", a.stderr);
     assert!(env.log().contains("ARG: -m\nARG: fake/alpha"));
 }
+
+#[test]
+fn works_with_opencode_2() {
+    let env = Env::new();
+    let run = |args: &[&str], mode: &str| {
+        out(env
+            .command(mode)
+            .env("FAKE_OC_V2", "1")
+            .args(args)
+            .output()
+            .expect("run"))
+    };
+    let s = run(&["setup", "--json"], "answer");
+    assert_eq!(s.code, 0, "{}", s.stderr);
+    let v: serde_json::Value = serde_json::from_str(&s.stdout).expect("json");
+    assert_eq!(v["opencode"], "2.5.1");
+    assert_eq!(v["providers"][0], "Fakeprov");
+    assert_eq!(v["ready"], true);
+
+    let a = run(
+        &["ask", "--model", "fake/alpha", "--effort", "high", "hi"],
+        "answer",
+    );
+    assert_eq!(a.code, 0, "{}", a.stderr);
+    assert!(a.stdout.contains("fake answer"), "{}", a.stdout);
+    let log = env.log();
+    assert!(log.contains("--standalone"), "{log}");
+    assert!(log.contains("fake/alpha#high"), "{log}");
+
+    env.dirty();
+    let r = run(&["review"], "review-ok");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let t = run(&["task", "--write", "say hi"], "answer");
+    assert_eq!(t.code, 0, "{}", t.stderr);
+    // Throwaway runs are archived with 2.x; tasks are not.
+    let log = env.log();
+    let runs: Vec<&str> = log.split("--- run\n").filter(|r| !r.is_empty()).collect();
+    assert!(
+        runs.iter().any(|r| r.contains("ARG: --archived\n")),
+        "{log}"
+    );
+    assert!(
+        !runs.last().expect("task run").contains("ARG: --archived\n"),
+        "{log}"
+    );
+}
+
+#[test]
+fn fork_continues_a_copy_and_needs_a_session() {
+    let env = Env::new();
+    let first = env.run(&["task", "look around"], "answer");
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    let f = env.run(
+        &["task", "--resume-last", "--fork", "try another way"],
+        "answer",
+    );
+    assert_eq!(f.code, 0, "{}", f.stderr);
+    let log = env.log();
+    let last = log.rsplit("--- run\n").next().unwrap_or("");
+    assert!(
+        last.contains("ARG: --fork\n") && last.contains("ARG: -s\n"),
+        "{last}"
+    );
+    assert!(
+        !last.contains("--archived"),
+        "opencode 1 has no --archived: {last}"
+    );
+    assert_eq!(env.run(&["task", "--fork", "x"], "answer").code, 2);
+}
+
+#[test]
+fn a_second_worker_does_not_rerun_a_finished_job() {
+    let env = Env::new();
+    let o = env.run(&["task", "--background", "hello"], "answer");
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let id = job_id(&o.stdout, "task-");
+    let s = env.run(
+        &["status", &id, "--wait", "--timeout-ms", "20000"],
+        "answer",
+    );
+    assert!(s.stdout.contains("completed"), "{}", s.stdout);
+    let again = env.run(&["task-worker", "--job-id", &id], "answer");
+    assert_ne!(again.code, 0, "a finished job ran again");
+    assert_eq!(env.log().matches("PROMPT:").count(), 1, "{}", env.log());
+    let s = env.run(&["status", &id], "answer");
+    assert!(s.stdout.contains("completed"), "{}", s.stdout);
+}
+
+#[test]
+fn help_inside_a_prompt_is_prompt_text() {
+    let env = Env::new();
+    let o = env.run(&["task", "explain", "--help", "handling"], "answer");
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        env.log().contains("explain --help handling"),
+        "{}",
+        env.log()
+    );
+}
+
+#[test]
+fn only_a_missing_opencode_is_reported_as_missing() {
+    let env = Env::new();
+    let o = out(env
+        .command("answer")
+        .env("OPENCODE_BIN", env.data.path().join("no-such-opencode"))
+        .args(["ask", "hi"])
+        .output()
+        .expect("run"));
+    assert_eq!(o.code, 3, "{}", o.stderr);
+    assert!(o.stderr.contains("not installed"), "{}", o.stderr);
+    let o = out(env
+        .command("answer")
+        .args(["ask", "hi"])
+        .current_dir(env.data.path())
+        .args(["--cwd", &env.data.path().join("gone").to_string_lossy()])
+        .output()
+        .expect("run"));
+    assert!(!o.stderr.contains("not installed"), "{}", o.stderr);
+}
+
+#[test]
+fn a_failed_start_removes_the_worktree() {
+    let env = Env::new();
+    let o = out(env
+        .command("answer")
+        .env("OPENCODE_BIN", env.data.path().join("no-such-opencode"))
+        .args(["task", "--write", "--worktree", "change a.txt"])
+        .output()
+        .expect("run"));
+    assert_eq!(o.code, 3, "{}", o.stderr);
+    let list = Command::new("git")
+        .args(["worktree", "list"])
+        .current_dir(env.repo.path())
+        .output()
+        .expect("git");
+    assert_eq!(String::from_utf8_lossy(&list.stdout).lines().count(), 1);
+    let branches = Command::new("git")
+        .args(["branch", "--list", "opencode/*"])
+        .current_dir(env.repo.path())
+        .output()
+        .expect("git");
+    assert!(String::from_utf8_lossy(&branches.stdout).trim().is_empty());
+}

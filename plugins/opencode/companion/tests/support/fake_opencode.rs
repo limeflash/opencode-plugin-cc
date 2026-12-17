@@ -3,7 +3,10 @@
 //!
 //! Behaviour is chosen by `$FAKE_OC_MODE`. Each `run` appends its argv, its stdin (the prompt),
 //! `OPENCODE_CONFIG_CONTENT` and cwd to `$FAKE_OC_LOG`; `$FAKE_OC_PIDFILE` receives the pid; `$FAKE_OC_STATE` counts runs for
-//! `review-bad-then-ok`.
+//! `review-bad-then-ok`. With `$FAKE_OC_V2` set it behaves like opencode 2.x: `--version` reads
+//! `opencode v2.5.1`, `auth list` replaces `providers list`, and `run` refuses the 1.x-only flags
+//! (`--pure`, `--dir`, `--variant`, an upper-case `--log-level`) and a run without `--standalone`, the
+//! way a 2.x run through the shared service would not see the companion's agent.
 
 use std::io::{Read, Write};
 use std::time::Duration;
@@ -16,6 +19,37 @@ const ATTENTION_REVIEW: &str = r#"{"verdict":"needs-attention","summary":"Proble
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let v2 = std::env::var_os("FAKE_OC_V2").is_some();
+    if v2 {
+        match args.first().map(String::as_str) {
+            Some("--version") => return println!("opencode v2.5.1"),
+            Some("providers") => {
+                eprintln!("ERRORS\n  Unknown command: providers");
+                std::process::exit(1)
+            }
+            Some("auth") if args.get(1).map(String::as_str) == Some("list") => {
+                return println!("Fakeprov             API key                     stored")
+            }
+            Some("run") => {
+                let bad = args
+                    .iter()
+                    .find(|a| ["--pure", "--dir", "--variant", "ERROR"].contains(&a.as_str()));
+                if let Some(bad) = bad {
+                    eprintln!(
+                        "ERRORS\n  Unrecognized flag or value: {bad} in command opencode run"
+                    );
+                    std::process::exit(1);
+                }
+                if !args.iter().any(|a| a == "--standalone") {
+                    println!(
+                        r#"{{"type":"error","sessionID":"s","error":{{"type":"unknown","message":"Agent not found"}}}}"#
+                    );
+                    std::process::exit(1);
+                }
+            }
+            _ => {}
+        }
+    }
     match args.first().map(String::as_str) {
         Some("--version") => return println!("1.19.6"),
         Some("models") => return print!("fake/alpha\nfake/beta-large\nother/gamma\n"),

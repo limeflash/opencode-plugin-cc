@@ -52,6 +52,12 @@ pub struct RunSpec {
     pub timeout: Option<Duration>,
     /// Strip [`REPO_LOCATING_ENV`] from the child's environment.
     pub strip_repo_env: bool,
+    /// opencode 2: create the session archived (`--archived`), out of the user's session lists, for
+    /// throwaway runs (ask, reviews, the stop gate). It can still be continued with `-s`. Ignored by 1.x,
+    /// which has no such flag.
+    pub archived: bool,
+    /// Fork `session` and continue the copy (`--fork`), leaving the original untouched.
+    pub fork: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -224,8 +230,10 @@ impl EventSink {
                 })
             }
             "error" => {
+                // 1.x: `error.data.message`; 2.x: `error.message` (with `error.type`).
                 let message = v["error"]["data"]["message"]
                     .as_str()
+                    .or_else(|| v["error"]["message"].as_str())
                     .or_else(|| v["error"]["name"].as_str())
                     .unwrap_or("opencode error")
                     .to_owned();
@@ -378,28 +386,42 @@ fn shim_target(dir: &std::path::Path, text: &str) -> Option<PathBuf> {
     )
 }
 
-/// The full argv after the executable, for `spec` (exposed for tests and logs).
-/// Shape: `run --format json --print-logs --log-level ERROR [--pure] [-m M] [--variant V] [--agent A]
-/// [-s S] [--auto] [--title T] --dir D -- <prompt>`. The error log on stderr is the only place
-/// opencode reports a provider failure it keeps retrying (see [`provider_error`]).
-pub fn build_args(spec: &RunSpec, agent_name: Option<&str>) -> Vec<OsString> {
-    let mut args: Vec<OsString> = [
-        "run",
-        "--format",
-        "json",
-        "--print-logs",
-        "--log-level",
-        "ERROR",
-    ]
-    .into_iter()
-    .map(Into::into)
-    .collect();
-    if spec.pure {
+/// The full argv after the executable, for `spec` and an opencode CLI of major version `major`
+/// (exposed for tests and logs). The error log on stderr is the only place opencode reports a provider
+/// failure it keeps retrying (see [`provider_error`]).
+///
+/// - 1.x: `run --format json --print-logs --log-level ERROR [--pure] [-m M] [--variant V] [--agent A]
+///   [-s S] [--auto] [--title T] --dir D`.
+/// - 2.x: `run --standalone --format json --print-logs --log-level error [-m M[#V]] [--agent A] [-s S]
+///   [--auto] [--title T]`. `--standalone` gives the run a private server: the shared background
+///   service would not see our `OPENCODE_CONFIG_CONTENT`, and the read-only agent would not exist. 2.x
+///   has no `--pure`, `--variant` (the effort rides on the model as `model#variant`) or `--dir` (the
+///   child's cwd is the directory), and takes the log level in lower case.
+pub fn build_args(spec: &RunSpec, agent_name: Option<&str>, major: u32) -> Vec<OsString> {
+    let v2 = major >= 2;
+    let mut args: Vec<OsString> = vec!["run".into()];
+    if v2 {
+        args.push("--standalone".into());
+    }
+    for a in ["--format", "json", "--print-logs", "--log-level"] {
+        args.push(a.into());
+    }
+    args.push(if v2 { "error" } else { "ERROR" }.into());
+    if spec.pure && !v2 {
         args.push("--pure".into());
     }
+    let (model, variant) = if v2 {
+        let model = match (&spec.model, &spec.variant) {
+            (Some(m), Some(v)) if !m.contains('#') => Some(format!("{m}#{v}")),
+            (m, _) => m.clone(),
+        };
+        (model, None)
+    } else {
+        (spec.model.clone(), spec.variant.clone())
+    };
     for (flag, value) in [
-        ("-m", spec.model.as_deref()),
-        ("--variant", spec.variant.as_deref()),
+        ("-m", model.as_deref()),
+        ("--variant", variant.as_deref()),
         ("--agent", agent_name),
         ("-s", spec.session.as_deref()),
     ] {
@@ -408,6 +430,12 @@ pub fn build_args(spec: &RunSpec, agent_name: Option<&str>) -> Vec<OsString> {
             args.push(value.into());
         }
     }
+    if spec.fork && spec.session.is_some() {
+        args.push("--fork".into());
+    }
+    if spec.archived && v2 {
+        args.push("--archived".into());
+    }
     if spec.profile == Profile::Write {
         args.push("--auto".into());
     }
@@ -415,8 +443,10 @@ pub fn build_args(spec: &RunSpec, agent_name: Option<&str>) -> Vec<OsString> {
         args.push("--title".into());
         args.push(title.into());
     }
-    args.push("--dir".into());
-    args.push(spec.dir.as_os_str().to_owned());
+    if !v2 {
+        args.push("--dir".into());
+        args.push(spec.dir.as_os_str().to_owned());
+    }
     // The prompt goes to stdin (see `run_with`), not argv: a review prompt with an inline diff passes
     // Windows' 32 767-character command line and Linux's 128 KiB per argument, and argv is readable by
     // every local user through `ps`.
@@ -493,8 +523,14 @@ fn run_with(
             .as_deref(),
         agent.as_deref(),
     );
+    let major = cli_major();
+    if major >= 2 && spec.model.is_none() && spec.variant.is_some() {
+        eprintln!(
+            "opencode 2 takes the effort as part of the model (`model#variant`): pass --model too, or set a default model, for --effort to apply"
+        );
+    }
     let mut cmd = Command::new(opencode_bin());
-    cmd.args(build_args(spec, agent.as_deref()))
+    cmd.args(build_args(spec, agent.as_deref(), major))
         .current_dir(&spec.dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -508,7 +544,7 @@ fn run_with(
     // opencode stays in our process group, so Ctrl-C or a timeout signal sent to the group reaches it
     // too; `kill_tree` walks the descendants itself and needs no group of its own.
     crate::process::no_console_window(&mut cmd);
-    let mut child = cmd.spawn()?;
+    let mut child = cmd.spawn().map_err(spawn_error)?;
     let pid = child.id();
     // opencode reads a piped stdin to its end before it starts (verified with 1.19.6). A writer thread,
     // so a prompt larger than the pipe buffer cannot block us; an early exit just ends the write.
@@ -537,20 +573,29 @@ fn run_with(
         let _ = out_tx.send(Feed::Eof);
     });
     let stderr = child.stderr.take().expect("piped stderr");
+    // Shared, not returned by the thread: a grandchild that inherited stderr can keep the pipe open
+    // after opencode died, and what was already read must still reach the error message.
+    let tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let reader_tail = std::sync::Arc::clone(&tail);
     let reader = std::thread::spawn(move || {
         let mut r = BufReader::new(stderr);
-        let mut tail = Vec::new();
         let mut line = Vec::new();
         while r.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-            if let Some(message) = provider_error(&String::from_utf8_lossy(&line)) {
+            let text = String::from_utf8_lossy(&line);
+            if let Some(message) = provider_error(&text) {
                 let _ = tx.send(Feed::Provider(message));
             }
-            tail.append(&mut line);
-            if tail.len() > 65536 {
-                tail.drain(..tail.len() - 65536);
+            // opencode 2 logs its server at INFO whatever `--log-level` says: keep only what helps.
+            if !is_log_noise(&text) {
+                let mut tail = reader_tail.lock().unwrap_or_else(|e| e.into_inner());
+                tail.extend_from_slice(&line);
+                if tail.len() > 65536 {
+                    let excess = tail.len() - 65536;
+                    tail.drain(..excess);
+                }
             }
+            line.clear();
         }
-        String::from_utf8_lossy(&tail).into_owned()
     });
 
     let started = Instant::now();
@@ -629,10 +674,12 @@ fn run_with(
     while !reader.is_finished() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    let stderr_tail = if reader.is_finished() {
-        reader.join().unwrap_or_default()
-    } else {
-        String::new()
+    if reader.is_finished() {
+        let _ = reader.join();
+    }
+    let stderr_tail = {
+        let tail = tail.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&tail).into_owned()
     };
     let provider = failing.map(|(m, _)| m);
     let mut error = sink.error;
@@ -676,6 +723,69 @@ fn run_with(
     })
 }
 
+/// opencode could not be started because the executable was not found.
+#[derive(Debug)]
+pub struct Missing(pub std::io::Error);
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "opencode could not be started: {}", self.0)
+    }
+}
+
+impl std::error::Error for Missing {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// A spawn error of the opencode executable: [`Missing`] when it was not found.
+pub fn spawn_error(e: std::io::Error) -> anyhow::Error {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        Missing(e).into()
+    } else {
+        e.into()
+    }
+}
+
+/// A logfmt line below WARN (`level=INFO`, `level=DEBUG`, `level=TRACE`): not worth keeping.
+fn is_log_noise(line: &str) -> bool {
+    ["level=INFO", "level=DEBUG", "level=TRACE"]
+        .iter()
+        .any(|l| line.contains(l))
+}
+
+/// The version number in `opencode --version` output: `1.19.6` from 1.x, `opencode v2.5.1` from 2.x.
+pub fn version_number(raw: &str) -> &str {
+    let raw = raw.trim();
+    raw.rsplit(char::is_whitespace)
+        .next()
+        .unwrap_or(raw)
+        .trim_start_matches(['v', 'V'])
+}
+
+/// Major version in `opencode --version` output; 1 when it cannot be read.
+pub fn major_of(raw: &str) -> u32 {
+    version_number(raw)
+        .split('.')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1)
+}
+
+/// Major version of the opencode CLI the companion runs, asked once per executable and process.
+pub fn cli_major() -> u32 {
+    static SEEN: std::sync::Mutex<Vec<(OsString, u32)>> = std::sync::Mutex::new(Vec::new());
+    let bin = opencode_bin();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, major)) = seen.iter().find(|(b, _)| *b == bin) {
+        return *major;
+    }
+    let major = version().as_deref().map_or(1, major_of);
+    seen.push((bin, major));
+    major
+}
+
 /// `opencode --version`, trimmed; `None` if opencode cannot be run.
 pub fn version() -> Option<String> {
     let out = crate::process::output_within(
@@ -692,6 +802,81 @@ pub fn version() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spec_for_args() -> RunSpec {
+        RunSpec {
+            dir: PathBuf::from("/repo"),
+            prompt: String::new(),
+            model: Some("zai/glm-5".into()),
+            variant: Some("high".into()),
+            agent: None,
+            session: Some("ses_1".into()),
+            title: Some("t".into()),
+            profile: Profile::ReadOnly,
+            pure: true,
+            timeout: None,
+            strip_repo_env: false,
+            archived: true,
+            fork: true,
+        }
+    }
+
+    #[test]
+    fn args_for_opencode_1() {
+        let args: Vec<String> = build_args(&spec_for_args(), Some("ro"), 1)
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args.join(" "),
+            "run --format json --print-logs --log-level ERROR --pure -m zai/glm-5 --variant high \
+             --agent ro -s ses_1 --fork --title t --dir /repo"
+        );
+    }
+
+    #[test]
+    fn args_for_opencode_2() {
+        let args: Vec<String> = build_args(&spec_for_args(), Some("ro"), 2)
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args.join(" "),
+            "run --standalone --format json --print-logs --log-level error -m zai/glm-5#high \
+             --agent ro -s ses_1 --fork --archived --title t"
+        );
+        let mut no_model = spec_for_args();
+        no_model.model = None;
+        let args = build_args(&no_model, None, 2);
+        assert!(!args.iter().any(|a| a == "--variant" || a == "-m"));
+    }
+
+    #[test]
+    fn version_shapes() {
+        assert_eq!(version_number("1.19.6\n"), "1.19.6");
+        assert_eq!(version_number("opencode v2.5.1"), "2.5.1");
+        assert_eq!(major_of("1.19.6"), 1);
+        assert_eq!(major_of("opencode v2.5.1"), 2);
+        assert_eq!(major_of("garbage"), 1);
+    }
+
+    #[test]
+    fn opencode_2_error_event() {
+        let mut sink = EventSink::default();
+        sink.feed(r#"{"type":"error","sessionID":"s","error":{"type":"provider.no-route","message":"Model unavailable: x/y"}}"#);
+        assert_eq!(sink.error.as_deref(), Some("Model unavailable: x/y"));
+    }
+
+    #[test]
+    fn log_noise() {
+        assert!(is_log_noise(
+            "timestamp=1 level=INFO run=a message=\"cli starting\""
+        ));
+        assert!(!is_log_noise(
+            "timestamp=1 level=ERROR message=\"stream error\""
+        ));
+    }
+
     #[test]
     fn fixtures() {
         let mut sink = EventSink::default();
@@ -726,7 +911,7 @@ mod tests {
         let _guard = LOCK.lock().expect("lock");
         let dir = tempfile::tempdir().expect("tempdir");
         let bin = dir.path().join("fake");
-        std::fs::write(&bin, "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\ncat > prompt\nprintf '%s' \"$OPENCODE_CONFIG_CONTENT\" > config\nprintf '%s\\n' '{\"type\":\"text\",\"part\":{\"messageID\":\"m\",\"text\":\"ok\"}}'\n").expect("script");
+        std::fs::write(&bin, "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.19.6; exit 0; }\nprintf '%s\\n' \"$@\" > args\ncat > prompt\nprintf '%s' \"$OPENCODE_CONFIG_CONTENT\" > config\nprintf '%s\\n' '{\"type\":\"text\",\"part\":{\"messageID\":\"m\",\"text\":\"ok\"}}'\n").expect("script");
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         let old = std::env::var_os(OPENCODE_BIN_ENV);
         std::env::set_var(OPENCODE_BIN_ENV, &bin);
@@ -742,6 +927,8 @@ mod tests {
             pure: true,
             timeout: Some(Duration::from_secs(2)),
             strip_repo_env: true,
+            archived: false,
+            fork: false,
         };
         let result = run(&spec, &mut |_| {}).expect("run");
         std::fs::write(&bin, "#!/bin/sh\nsleep 10\n").expect("script");

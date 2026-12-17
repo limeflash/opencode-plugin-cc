@@ -86,6 +86,20 @@ pub fn git_env(
     args: &[&str],
     env: &[(&str, &std::ffi::OsStr)],
 ) -> anyhow::Result<String> {
+    let mut cmd = git_command(cwd, args);
+    let out = cmd
+        .envs(env.iter().copied())
+        .output()
+        .map_err(spawn_error)?;
+    anyhow::ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn git_command(cwd: &Path, args: &[&str]) -> std::process::Command {
     let mut cmd = std::process::Command::new("git");
     cmd.current_dir(cwd)
         .args(["-c", "core.quotepath=off", "-c", "color.ui=never"])
@@ -95,51 +109,104 @@ pub fn git_env(
     for key in LOCATING_ENV {
         cmd.env_remove(key);
     }
-    let out = cmd
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .envs(env.iter().copied())
-        .output()
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
-                anyhow::anyhow!("git is not installed. Install Git and retry.")
-            }
-            _ => anyhow::anyhow!("Unable to run git: {e}"),
-        })?;
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd
+}
+
+fn spawn_error(e: std::io::Error) -> anyhow::Error {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            anyhow::anyhow!("git is not installed. Install Git and retry.")
+        }
+        _ => anyhow::anyhow!("Unable to run git: {e}"),
+    }
+}
+
+/// [`git`], but stdout is read only up to `cap` bytes: `Ok(None)` when the output is longer (git is
+/// killed at once, so a huge diff is never held in memory).
+pub fn git_capped(cwd: &Path, args: &[&str], cap: usize) -> anyhow::Result<Option<String>> {
+    use std::io::Read;
+    let mut child = git_command(cwd, args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(spawn_error)?;
+    let stderr = child.stderr.take();
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut e) = stderr {
+            let _ = e.by_ref().take(64 * 1024).read_to_end(&mut buf);
+            let _ = std::io::copy(&mut e, &mut std::io::sink());
+        }
+        buf
+    });
+    let mut buf = Vec::new();
+    if let Some(out) = child.stdout.as_mut() {
+        out.take(cap as u64 + 1).read_to_end(&mut buf)?;
+    }
+    if buf.len() > cap {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = err_reader.join();
+        return Ok(None);
+    }
+    let status = child.wait()?;
+    let stderr = err_reader.join().unwrap_or_default();
     anyhow::ensure!(
-        out.status.success(),
+        status.success(),
         "{}",
-        String::from_utf8_lossy(&out.stderr).trim()
+        String::from_utf8_lossy(&stderr).trim()
     );
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
-/// Repo top level, or Err when outside a repository.
+
+/// Repo top level, or Err when outside a repository. Only the line break git adds is removed: a
+/// directory name may legitimately end in a space.
 pub fn repo_root(cwd: &Path) -> anyhow::Result<PathBuf> {
-    Ok(PathBuf::from(
-        git(cwd, &["rev-parse", "--show-toplevel"])
-            .map_err(|_| anyhow::anyhow!("This command must run inside a Git repository."))?
-            .trim(),
-    ))
+    let out = git(cwd, &["rev-parse", "--show-toplevel"])
+        .map_err(|_| anyhow::anyhow!("This command must run inside a Git repository."))?;
+    let out = out.strip_suffix('\n').unwrap_or(&out);
+    let out = out.strip_suffix('\r').unwrap_or(out);
+    Ok(PathBuf::from(out))
 }
-fn lines(s: &str) -> Vec<String> {
-    s.lines()
+/// Split NUL-separated (`-z`) git output; names are never quoted in that form.
+fn nul_list(s: &str) -> Vec<String> {
+    s.split('\0')
         .filter(|x| !x.is_empty())
         .map(str::to_owned)
         .collect()
 }
 pub fn working_tree_state(repo: &Path) -> anyhow::Result<WorkingTreeState> {
     Ok(WorkingTreeState {
-        staged: lines(&git(
+        staged: nul_list(&git(
             repo,
-            &["diff", "--no-ext-diff", "--cached", "--name-only"],
+            &["diff", "--no-ext-diff", "--cached", "--name-only", "-z"],
         )?),
-        unstaged: lines(&git(repo, &["diff", "--no-ext-diff", "--name-only"])?),
-        untracked: lines(&git(repo, &["ls-files", "--others", "--exclude-standard"])?),
+        unstaged: nul_list(&git(repo, &["diff", "--no-ext-diff", "--name-only", "-z"])?),
+        untracked: nul_list(&git(
+            repo,
+            &["ls-files", "-z", "--others", "--exclude-standard"],
+        )?),
     })
 }
 pub fn default_branch(repo: &Path) -> anyhow::Result<String> {
     if let Ok(s) = git(repo, &["symbolic-ref", "refs/remotes/origin/HEAD"]) {
         if let Some(x) = s.trim().strip_prefix("refs/remotes/origin/") {
-            return Ok(x.to_owned());
+            // A clone may have no local branch of that name: use the remote-tracking ref then.
+            let local = git(
+                repo,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{x}"),
+                ],
+            );
+            return Ok(if local.is_ok() {
+                x.to_owned()
+            } else {
+                format!("origin/{x}")
+            });
         }
     }
     for name in ["main", "master", "trunk"] {
@@ -212,6 +279,7 @@ pub fn collect_context(repo: &Path, target: &Target) -> anyhow::Result<ReviewCon
     };
     // `--binary` is left out on purpose: base85 patches of binary files are noise to a reviewer
     // ("Binary files a/x and b/x differ" is what it needs).
+    let too_large;
     let (summary, changed_files, prefix, diff, stat) = match target {
         Target::WorkingTree { .. } => {
             let state = working_tree_state(&root)?;
@@ -223,20 +291,35 @@ pub fn collect_context(repo: &Path, target: &Target) -> anyhow::Result<ReviewCon
             .concat();
             files.sort();
             files.dedup();
-            let staged = git(
-                &root,
-                &["diff", "--cached", "--no-ext-diff", "--submodule=diff"],
-            )?;
-            let unstaged = git(&root, &["diff", "--no-ext-diff", "--submodule=diff"])?;
+            let mut budget = Budget::new();
+            let staged = if files.len() > MAX_INLINE_FILES {
+                budget.skip()
+            } else {
+                budget.diff(
+                    &root,
+                    &["diff", "--cached", "--no-ext-diff", "--submodule=diff"],
+                )?
+            };
+            let unstaged = if files.len() > MAX_INLINE_FILES {
+                budget.skip()
+            } else {
+                budget.diff(&root, &["diff", "--no-ext-diff", "--submodule=diff"])?
+            };
+            too_large = budget.exceeded;
             let prefix = section(
                 "Git Status",
                 &git(&root, &["status", "--short", "--untracked-files=all"])?,
             );
+            let untracked = if too_large || files.len() > MAX_INLINE_FILES {
+                String::new()
+            } else {
+                untracked_files(&root, &state.untracked)
+            };
             let diff = format!(
                 "{}{}{}",
                 section("Staged Diff", &staged),
                 section("Unstaged Diff", &unstaged),
-                section("Untracked Files", &untracked_files(&root, &state.untracked))
+                section("Untracked Files", &untracked)
             );
             let stat = format!(
                 "{}{}",
@@ -270,9 +353,9 @@ pub fn collect_context(repo: &Path, target: &Target) -> anyhow::Result<ReviewCon
             })?;
             let merge = merge.trim();
             let range = format!("{merge}..HEAD");
-            let files = lines(&git(
+            let files = nul_list(&git(
                 &root,
-                &["diff", "--no-ext-diff", "--name-only", &range],
+                &["diff", "--no-ext-diff", "--name-only", "-z", &range],
             )?);
             let stat = section(
                 "Diff Stat",
@@ -282,13 +365,17 @@ pub fn collect_context(repo: &Path, target: &Target) -> anyhow::Result<ReviewCon
                 "Commit Log",
                 &git(&root, &["log", "--oneline", "--decorate", &range])?,
             );
-            let diff = section(
-                "Branch Diff",
-                &git(
+            let mut budget = Budget::new();
+            let body = if files.len() > MAX_INLINE_FILES {
+                budget.skip()
+            } else {
+                budget.diff(
                     &root,
                     &["diff", "--no-ext-diff", "--submodule=diff", &range],
-                )?,
-            );
+                )?
+            };
+            too_large = budget.exceeded;
+            let diff = section("Branch Diff", &body);
             (
                 format!("Reviewing branch {branch} against {base_ref} from merge-base {merge}."),
                 files,
@@ -298,8 +385,9 @@ pub fn collect_context(repo: &Path, target: &Target) -> anyhow::Result<ReviewCon
             )
         }
     };
-    let inline_diff =
-        changed_files.len() <= MAX_INLINE_FILES && diff.len() <= MAX_INLINE_DIFF_BYTES;
+    let inline_diff = !too_large
+        && changed_files.len() <= MAX_INLINE_FILES
+        && diff.len() <= MAX_INLINE_DIFF_BYTES;
     let guidance = if inline_diff {
         "Use the repository context below as primary evidence."
     } else {
@@ -325,6 +413,36 @@ pub fn collect_context(repo: &Path, target: &Target) -> anyhow::Result<ReviewCon
         inline_diff,
         guidance,
     })
+}
+
+/// Bytes of diff text still allowed inline; a diff that does not fit is never fully read.
+struct Budget {
+    left: usize,
+    exceeded: bool,
+}
+impl Budget {
+    fn new() -> Self {
+        Budget {
+            left: MAX_INLINE_DIFF_BYTES,
+            exceeded: false,
+        }
+    }
+    fn skip(&mut self) -> String {
+        self.exceeded = true;
+        String::new()
+    }
+    fn diff(&mut self, root: &Path, args: &[&str]) -> anyhow::Result<String> {
+        if self.exceeded {
+            return Ok(String::new());
+        }
+        match git_capped(root, args, self.left)? {
+            Some(text) => {
+                self.left -= text.len();
+                Ok(text)
+            }
+            None => Ok(self.skip()),
+        }
+    }
 }
 
 /// `### path` + fenced text for each untracked file that is small text; a skip note otherwise.
@@ -358,8 +476,10 @@ fn untracked_files(root: &Path, files: &[String]) -> String {
 /// Per-file state of a work tree, from [`fingerprint`]: path → digest, plus [`HEAD_KEY`].
 pub type Snapshot = std::collections::BTreeMap<String, String>;
 
-/// Key of the `HEAD` commit in a [`Snapshot`], so a commit made during a run also counts.
-pub const HEAD_KEY: &str = "HEAD";
+/// Key of the `HEAD` commit in a [`Snapshot`], so a commit made during a run also counts. It starts
+/// with NUL, which no git path can contain, so a work-tree file named `HEAD` cannot collide with it;
+/// [`changed_paths`] reports it as plain `HEAD`.
+pub const HEAD_KEY: &str = "\0HEAD";
 
 /// Snapshot of everything a read-only run must not change: `HEAD`, and for every staged, unstaged or
 /// untracked path, a digest of which of those lists it is in and of its bytes on disk. Comparing two
@@ -422,20 +542,61 @@ fn hash_entry(path: &Path, h: &mut sha2::Sha256) {
         if let Err(e) = streamed {
             h.update(format!("unreadable:{:?}", e.kind()));
         }
+    } else if kind.is_dir() && path.join(".git").exists() {
+        // A nested repository or submodule: its own HEAD, status and diff.
+        for args in [
+            &["rev-parse", "HEAD"][..],
+            &["status", "--porcelain", "-z"],
+            &["diff", "--no-ext-diff", "HEAD"],
+        ] {
+            h.update(b"\0nested:");
+            hash_git_output(path, args, h);
+        }
     } else {
         h.update(format!("special:{kind:?}"));
     }
 }
 
+/// Stream the stdout of `git <args>` run in `dir` into `h` (an exit failure contributes a marker).
+fn hash_git_output(dir: &Path, args: &[&str], h: &mut sha2::Sha256) {
+    use sha2::Digest;
+    use std::io::Read;
+    let Ok(mut child) = git_command(dir, args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return h.update(b"git-unavailable");
+    };
+    if let Some(mut out) = child.stdout.take() {
+        let mut buf = [0u8; 64 * 1024];
+        while let Ok(n) = out.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+        }
+    }
+    if !child.wait().is_ok_and(|s| s.success()) {
+        h.update(b"git-failed");
+    }
+}
+
 /// Paths whose state differs between two snapshots (appeared, disappeared or changed), sorted; a new
-/// commit shows as [`HEAD_KEY`].
+/// commit shows as `HEAD`.
 pub fn changed_paths(before: &Snapshot, after: &Snapshot) -> Vec<String> {
     let mut keys: Vec<&String> = before.keys().chain(after.keys()).collect();
     keys.sort();
     keys.dedup();
     keys.into_iter()
         .filter(|k| before.get(*k) != after.get(*k))
-        .cloned()
+        .map(|k| {
+            if k == HEAD_KEY {
+                "HEAD".to_owned()
+            } else {
+                k.clone()
+            }
+        })
         .collect()
 }
 pub fn status_paths(repo: &Path) -> anyhow::Result<Vec<String>> {
@@ -506,7 +667,7 @@ mod tests {
             ],
         )?;
         let committed = changed_paths(&after, &fingerprint(repo)?);
-        assert!(committed.contains(&HEAD_KEY.to_owned()), "{committed:?}");
+        assert!(committed.contains(&"HEAD".to_owned()), "{committed:?}");
         // An untracked link to an endless device is hashed as a link, never read.
         #[cfg(unix)]
         {
@@ -624,5 +785,96 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let err = repo_root(tmp.path()).expect_err("not a repo").to_string();
         assert_eq!(err, "This command must run inside a Git repository.");
+    }
+
+    #[test]
+    fn default_branch_without_local_main_uses_origin() -> anyhow::Result<()> {
+        let tmp = repo()?;
+        let clone = tempfile::tempdir()?;
+        let dst = clone.path().join("c");
+        git(
+            clone.path(),
+            &["clone", "-q", &tmp.path().to_string_lossy(), "c"],
+        )?;
+        git(&dst, &["checkout", "-q", "-b", "feature"])?;
+        git(&dst, &["branch", "-D", "main"])?;
+        let name = default_branch(&dst)?;
+        assert_eq!(name, "origin/main");
+        git(&dst, &["rev-parse", "--verify", &name])?;
+        Ok(())
+    }
+
+    #[test]
+    fn file_named_head_does_not_hide_the_commit() -> anyhow::Result<()> {
+        let tmp = repo()?;
+        let repo = tmp.path();
+        std::fs::write(repo.join("HEAD"), "x")?;
+        let snap = fingerprint(repo)?;
+        assert!(snap.contains_key(HEAD_KEY) && snap.contains_key("HEAD"));
+        git(repo, &["add", "-A"])?;
+        git(repo, &["commit", "-qm", "c"])?;
+        assert!(changed_paths(&snap, &fingerprint(repo)?).contains(&"HEAD".to_owned()));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn odd_file_names_are_tracked_exactly() -> anyhow::Result<()> {
+        let tmp = repo()?;
+        let repo = tmp.path();
+        let name = "a\tb\n\"c\\d";
+        std::fs::write(repo.join(name), "1")?;
+        let state = working_tree_state(repo)?;
+        assert_eq!(state.untracked, vec![name.to_owned()]);
+        let before = fingerprint(repo)?;
+        std::fs::write(repo.join(name), "2")?;
+        assert_eq!(changed_paths(&before, &fingerprint(repo)?), vec![name]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_dir_ending_with_space_resolves() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("repo ");
+        std::fs::create_dir(&dir)?;
+        git(&dir, &["init", "-q"])?;
+        let root = repo_root(&dir)?;
+        assert!(root.to_string_lossy().ends_with("repo "), "{root:?}");
+        assert!(root.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn huge_diff_is_not_inlined_and_capped_reader_stops() -> anyhow::Result<()> {
+        let tmp = repo()?;
+        let repo = tmp.path();
+        std::fs::write(
+            repo.join("file"),
+            "line of text\n".repeat(MAX_INLINE_DIFF_BYTES / 4),
+        )?;
+        assert!(git_capped(repo, &["diff"], 1024)?.is_none());
+        assert!(git_capped(repo, &["diff", "--stat"], 1024)?.is_some());
+        let ctx = collect_context(repo, &resolve_target(repo, None, None)?)?;
+        assert!(!ctx.inline_diff);
+        assert!(ctx.content.contains("## Changed Files"));
+        assert!(!ctx.content.contains("line of text"));
+        Ok(())
+    }
+
+    #[test]
+    fn nested_repo_edits_change_the_fingerprint() -> anyhow::Result<()> {
+        let tmp = repo()?;
+        let repo = tmp.path();
+        let nested = repo.join("nested");
+        std::fs::create_dir(&nested)?;
+        git(&nested, &["init", "-q"])?;
+        std::fs::write(nested.join("f"), "1")?;
+        let before = fingerprint(repo)?;
+        std::fs::write(nested.join("f"), "2")?;
+        std::fs::write(nested.join("g"), "3")?;
+        let after = fingerprint(repo)?;
+        assert_eq!(changed_paths(&before, &after), vec!["nested/"]);
+        Ok(())
     }
 }

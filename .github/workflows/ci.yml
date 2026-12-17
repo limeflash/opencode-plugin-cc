@@ -55,7 +55,7 @@ jobs:
           ls -a "$CLAUDE_PLUGIN_DATA/bin/$v"
           # Downloaded for this platform, not quietly built from source; nothing left behind.
           test ! -e "$CLAUDE_PLUGIN_DATA/build"
-          test ! -e "$CLAUDE_PLUGIN_DATA/bin/$v/.download"
+          if ls -d "$CLAUDE_PLUGIN_DATA/bin/$v"/.download* >/dev/null 2>&1; then echo "download left behind" >&2; exit 1; fi
           test ! -e "$CLAUDE_PLUGIN_DATA/bin/$v/.install.lock"
           # Second run: straight from the cache.
           sh plugins/opencode/scripts/companion help | grep -q adversarial-review

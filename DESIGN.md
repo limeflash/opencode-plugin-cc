@@ -4,7 +4,8 @@ A Claude Code plugin that drives the **opencode** CLI (`anomalyco/opencode`), at
 `openai/codex-plugin-cc` and beyond it. The runtime is one Rust binary, `opencode-companion`;
 the plugin's slash commands, subagent, skills and hooks all call it.
 
-Everything marked *verified* below was checked live against opencode 1.19.6 and its source.
+Everything marked *verified* below was checked live against opencode 1.19.6 and its source. opencode 2.x
+(checked live with 2.5.1) is supported too; its differences are listed under "opencode 2.x" below.
 
 ## 1. Facts about opencode the design rests on
 
@@ -73,7 +74,7 @@ Exit codes: 0 ok; 1 runtime failure; 2 usage error; 3 opencode missing; 4 review
 | `ask [--model M] [--effort E] [--file PATH]… <prompt>` | one-shot, read-only, **outside the repo** (temp dir) |
 | `review [--base REF] [--scope auto\|working-tree\|branch] [--model M] [--effort E] [--background]` | balanced review of local git changes, read-only, structured |
 | `adversarial-review [same] [focus…]` | challenge review, read-only, structured |
-| `task [--write] [--worktree] [--resume-last\|--resume\|--session ID\|--fresh] [--model M] [--effort E] [--agent A] [--background] [--prompt-file F] [prompt…]` | delegate work; stdin read if piped and no prompt |
+| `task [--write] [--worktree] [--resume-last\|--resume\|--session ID\|--fresh] [--fork] [--model M] [--effort E] [--agent A] [--background] [--prompt-file F] [prompt…]` | delegate work; stdin read if piped and no prompt |
 | `task-worker --job-id ID` | internal: runs a queued background job |
 | `task-resume-candidate` | JSON: is there a resumable session for this Claude session |
 | `status [job-id] [--all] [--wait] [--timeout-ms N]` | jobs table / one job |
@@ -133,6 +134,28 @@ job is marked `failed`. This turns "should be read-only" into "proven read-only 
 `--file` paths are copied into the temp dir first (they are the only repo content it sees).
 
 ## 5. Running opencode (`opencode.rs`)
+
+### opencode 2.x
+
+The major version is read once per process from `opencode --version` (`1.19.6`, or `opencode v2.5.1`
+from 2.x; unreadable counts as 1). What changed, *verified on 2.5.1*:
+
+- A background service runs sessions by default. It does not see the client's
+  `OPENCODE_CONFIG_CONTENT`, so the read-only agent "is not found". Every companion call to opencode 2
+  passes `--standalone` (a private server for that process): `run`, `models` and `auth list`. Without it
+  even `models` starts the service and leaves it running.
+- `run` has no `--pure` (dropped), `--variant` (the effort rides on the model: `-m provider/model#high`;
+  with no model the effort cannot be passed, and the companion says so) or `--dir` (the child's cwd is the
+  directory, as with 1.x).
+- `--log-level` takes lower case (`error`); with `--print-logs` the server still logs at INFO, so lines
+  below WARN are not kept for error messages.
+- `providers list` is gone: `auth list` prints `name  credential  source` columns.
+- `run --archived` creates the session archived (`time.archived` set), hidden from opencode's session
+  lists but still continued by `-s` (it stays archived). Used for ask, reviews and the stop gate, not for
+  tasks, which the user may want to find again. `--fork` (also in 1.x) continues a copy of `-s <id>`:
+  `task --fork` with `--resume-last`/`--session`.
+- The JSON event stream is unchanged (`step_start`, `text`, `tool_use`, `step_finish`); an `error` event
+  carries `error.message` (1.x: `error.data.message`).
 
 `OPENCODE_BIN` env overrides the binary (tests use a fake). Build the command:
 `opencode run --format json --print-logs --log-level ERROR [--pure] [-m M] [--variant E] [--agent A] [-s ID] [--auto] [--title T] --dir D`

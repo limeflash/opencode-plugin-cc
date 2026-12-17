@@ -24,16 +24,12 @@ Execution mode: same rules as `/opencode:review` —
 
 Foreground:
 ```bash
-sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" adversarial-review "$ARGUMENTS"
+sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" adversarial-review '<arguments without --wait>'
 ```
+Pass the arguments as ONE single-quoted word (escape each `'` inside as `'\''`); never use double quotes, which would expand `$(...)`, backticks, `"` and `\` in the user's text. `--wait` is Claude-side only: drop it before forwarding.
 Return stdout verbatim. Do not fix anything it reports.
 
-Background:
-```typescript
-Bash({
-  command: `sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" adversarial-review "$ARGUMENTS"`,
-  description: "opencode adversarial review",
-  run_in_background: true
-})
-```
-Then tell the user: "opencode adversarial review started in the background. Check `/opencode:status` for progress."
+Background: run the same command in a normal foreground Bash call (do NOT use `run_in_background`) with
+`--background` in the arguments. The companion starts its own tracked worker and returns a job id at
+once. Report the job id and tell the user: "opencode adversarial review started in the background.
+Check `/opencode:status` for progress."

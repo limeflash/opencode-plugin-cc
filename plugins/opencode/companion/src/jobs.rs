@@ -46,6 +46,8 @@ pub struct TaskRequest {
     pub worktree: bool,
     /// opencode session to continue.
     pub session: Option<String>,
+    /// Continue a fork of `session` instead of the session itself.
+    pub fork: bool,
     // review jobs
     pub base: Option<String>,
     pub scope: Option<String>,
@@ -345,12 +347,16 @@ pub fn cancel(store: &Store, job: &Job) -> anyhow::Result<Job> {
     store.log(&job.id, "Cancelled by user.");
     match marked {
         Some(job) => Ok(job),
-        None => {
-            let mut summary = job.clone();
-            mark(&mut summary);
-            store.upsert_job(&summary)?;
-            Ok(summary)
-        }
+        // No job file (a summary-only record): change the summary in place, under the lock, only if it
+        // still exists. A job pruned meanwhile must not come back as a cancelled ghost.
+        None => store
+            .update(|state| {
+                state.jobs.iter_mut().find(|j| j.id == job.id).map(|j| {
+                    mark(j);
+                    j.clone()
+                })
+            })?
+            .ok_or_else(|| anyhow::anyhow!("Job {} no longer exists.", job.id)),
     }
 }
 
@@ -434,11 +440,17 @@ fn sweep_dead(store: &Store, is_alive: impl Fn(u32) -> bool) {
         .map(|j| j.id.clone())
         .collect();
     for id in candidates {
+        let mut orphaned = None;
         let updated = store.update_job(&id, |job| {
             if is_stale(job, &is_alive) {
+                // A background worker led its own process group: its opencode may have outlived it.
+                orphaned = job.pid;
                 mark_dead(job);
             }
         });
+        if let Some(pgid) = orphaned {
+            crate::process::kill_orphaned_group(pgid);
+        }
         if let Ok(None) = updated {
             // No job file (pruned or never written): fix the summary alone.
             let _ = store.update(|state| {

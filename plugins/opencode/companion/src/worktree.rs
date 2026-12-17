@@ -41,9 +41,7 @@ fn snapshot(repo: &Path) -> anyhow::Result<(String, bool)> {
         .filter(|s| !s.is_empty());
     // In a sparse checkout the files outside the cone are absent on disk, and `add -A` would record
     // them as deleted: start from HEAD there instead.
-    let sparse = crate::git::git(repo, &["config", "--bool", "core.sparseCheckout"])
-        .is_ok_and(|v| v.trim() == "true");
-    if let (true, Some(head)) = (sparse, &head) {
+    if let (true, Some(head)) = (is_sparse(repo), &head) {
         return Ok((head.clone(), false));
     }
     let scratch = tempfile::tempdir()?;
@@ -70,6 +68,23 @@ fn snapshot(repo: &Path) -> anyhow::Result<(String, bool)> {
     args.extend(["-m", "opencode-companion: snapshot of uncommitted changes"]);
     let commit = crate::git::git(repo, &args)?.trim().to_owned();
     Ok((commit, true))
+}
+
+fn is_sparse(repo: &Path) -> bool {
+    crate::git::git(repo, &["config", "--bool", "core.sparseCheckout"])
+        .is_ok_and(|v| v.trim() == "true")
+}
+
+/// POSIX single-quote `v` for a copy-paste shell command; plain safe strings stay as they are.
+fn shell_quote(v: &str) -> String {
+    let plain = !v.is_empty()
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+=:,@%".contains(c));
+    if plain {
+        v.to_owned()
+    } else {
+        format!("'{}'", v.replace('\'', "'\\''"))
+    }
 }
 
 /// `-c user.name=… -c user.email=…` fallbacks when git has no identity configured for `repo`.
@@ -124,21 +139,30 @@ pub fn commit(info: &WorktreeInfo, summary: &str) -> anyhow::Result<String> {
 /// merged or cherry-picked; one started from a snapshot of uncommitted work is applied as a diff
 /// against that snapshot, so only opencode's edits land in the working tree.
 pub fn instructions(repo: &Path, info: &WorktreeInfo, diff_stat: &str) -> String {
-    let r = repo.display();
-    let b = &info.branch;
+    let r = &shell_quote(&repo.to_string_lossy());
+    let b = &shell_quote(&info.branch);
+    let base = shell_quote(&info.base);
+    let wt = shell_quote(&info.path.to_string_lossy());
     let take = if info.snapshot {
         format!(
             "The branch starts from a snapshot of your uncommitted changes.\n\
-             Apply opencode's edits to your working tree: `git -C {r} diff --binary {} {b} | git -C {r} apply`",
-            info.base
+             Apply opencode's edits to your working tree: `git -C {r} diff --binary {base} {b} | git -C {r} apply`"
         )
     } else {
         format!("Merge: `git -C {r} merge {b}`\nCherry-pick: `git -C {r} cherry-pick {b}`")
     };
+    // A sparse checkout is branched from HEAD alone (see `snapshot`): say so when edits were left out.
+    let sparse_note = if !info.snapshot
+        && is_sparse(repo)
+        && crate::git::working_tree_state(repo).is_ok_and(|s| s.is_dirty())
+    {
+        "\n\nNote: sparse checkout — your uncommitted edits are not in this worktree."
+    } else {
+        ""
+    };
     format!(
-        "Branch: `{b}`\n\n```\n{}\n```\n\n{take}\nRemove: `git -C {r} worktree remove --force {} && git -C {r} branch -D {b}`",
-        diff_stat.trim(),
-        info.path.display()
+        "Branch: `{b}`\n\n```\n{}\n```\n\n{take}\nRemove: `git -C {r} worktree remove --force {wt} && git -C {r} branch -D {b}`{sparse_note}",
+        diff_stat.trim()
     )
 }
 
@@ -202,6 +226,39 @@ mod tests {
         discard(&repo, &info)?;
         assert!(!info.path.exists());
         assert!(crate::git::git(&repo, &["rev-parse", "--verify", &info.branch]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn instructions_quote_paths_and_branch() {
+        assert_eq!(shell_quote("/a/b-c_d.e"), "/a/b-c_d.e");
+        assert_eq!(shell_quote("/a b/it's"), "'/a b/it'\\''s'");
+        let info = WorktreeInfo {
+            path: "/s t/wt".into(),
+            branch: "opencode/j".into(),
+            base: "abc".into(),
+            snapshot: false,
+        };
+        let text = instructions(Path::new("/my repo/it's"), &info, "stat");
+        assert!(
+            text.contains("git -C '/my repo/it'\\''s' merge opencode/j"),
+            "{text}"
+        );
+        assert!(text.contains("worktree remove --force '/s t/wt'"), "{text}");
+    }
+
+    #[test]
+    fn sparse_dirty_checkout_is_flagged_in_instructions() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo = repo_with_commit(tmp.path())?;
+        crate::git::git(&repo, &["config", "core.sparseCheckout", "true"])?;
+        std::fs::write(repo.join("a"), "dirty")?;
+        let info = create(&repo, &tmp.path().join("state"), "job4")?;
+        assert!(!info.snapshot);
+        let text = instructions(&repo, &info, "stat");
+        assert!(text.contains("Note: sparse checkout"), "{text}");
+        std::fs::write(repo.join("a"), "one")?;
+        assert!(!instructions(&repo, &info, "stat").contains("sparse"));
         Ok(())
     }
 

@@ -4,10 +4,10 @@ argument-hint: '[--enable-review-gate|--disable-review-gate] [--default-model <m
 allowed-tools: Bash(sh:*), Bash(npm:*), AskUserQuestion
 ---
 
-Run:
+Run (the arguments and `--json` go in ONE quoted word; the companion splits it itself):
 
 ```bash
-sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" setup --json "$ARGUMENTS"
+sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" setup "$ARGUMENTS --json"
 ```
 
 If the result says opencode is not installed and npm is available:

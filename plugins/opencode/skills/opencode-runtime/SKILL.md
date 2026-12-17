@@ -9,7 +9,9 @@ user-invocable: false
 Use only inside the `opencode:opencode-rescue` subagent.
 
 Helper:
-- `sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" task [flags] -- "<task text>"`
+- `sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" task [flags] -- '<task text>'`
+  (double quotes do not protect `$`, backticks, `"`, `\`; if the text has any of those, `'` or a newline,
+  use `task [flags] --prompt-file - <<'OPENCODE_TASK'` with a delimiter absent from the text)
 
 Flags `task` understands:
 - `--write` — opencode may edit files and run commands in the repository (default for rescue).
@@ -18,6 +20,7 @@ Flags `task` understands:
   the result explains how to merge or drop it.
 - `--resume-last` — continue the newest finished opencode session from this Claude session.
 - `--session <id>` — continue a specific opencode session.
+- `--fork` — with `--resume-last` or `--session`: continue a copy of that session, not the session itself.
 - `--model <provider/model|alias>`, `--effort <variant>` — only when the user asked.
 - `--background` — run as a tracked job and return its id at once.
 - `--prompt-file <path|->` — read the task text from a file or stdin.

@@ -187,9 +187,16 @@ pub fn kill_tree(pid: u32, grace: Duration) {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        // Re-scan: children may have been spawned while we waited.
+        // Re-scan from every survivor, not only the root: a child orphaned when the root died may
+        // have started helpers of its own while we waited.
         let mut survivors = with_descendants(pid);
-        survivors.extend(targets.iter().copied().filter(|&p| is_alive(p)));
+        for &p in &targets {
+            if is_alive(p) {
+                survivors.extend(with_descendants(p));
+            }
+        }
+        survivors.sort_unstable();
+        survivors.dedup();
         signal_all(&survivors, Signal::SIGKILL);
     }
     #[cfg(windows)]
@@ -199,6 +206,47 @@ pub fn kill_tree(pid: u32, grace: Duration) {
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .output();
     }
+}
+
+/// Kill what is left of a background worker that died: its opencode run stays in the worker's
+/// process group (the worker led it, see [`spawn_detached`]) and would go on spending tokens and
+/// editing files. Only members that are one of our programs are touched; a group id is not reused
+/// while any member lives, so this cannot reach an unrelated process. No-op on Windows, where the
+/// worker has no group (its children are gone with `taskkill /T` at cancel time).
+pub fn kill_orphaned_group(pgid: u32) {
+    #[cfg(windows)]
+    let _ = pgid;
+    #[cfg(unix)]
+    {
+        if pgid == 0 || i32::try_from(pgid).is_err() {
+            return;
+        }
+        let table = Command::new("ps")
+            .args(["-A", "-o", "pid=", "-o", "pgid=", "-o", "command="])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        for pid in group_members(&table, pgid) {
+            kill_tree(pid, Duration::from_secs(3));
+        }
+    }
+}
+
+/// Pids in `pgid` whose command is one of our programs, from `ps -o pid=,pgid=,command=` output.
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn group_members(table: &str, pgid: u32) -> Vec<u32> {
+    table
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let pid: u32 = parts.next()?.parse().ok()?;
+            let group: u32 = parts.next()?.parse().ok()?;
+            let command = parts.collect::<Vec<_>>().join(" ");
+            (group == pgid && pid != std::process::id() && is_our_program(&command)).then_some(pid)
+        })
+        .collect()
 }
 
 /// `pid` followed by all its descendants (from one `ps` snapshot), never including our own pid.
@@ -347,7 +395,11 @@ fn is_our_program(text: &str) -> bool {
     let text = text.trim();
     let exe = std::env::current_exe().ok();
     if let Some(path) = exe.as_ref().and_then(|p| p.to_str()) {
-        if !path.is_empty() && text.starts_with(path) {
+        // The whole path, not a prefix of a sibling's (`/opt/opencode-companion-old`).
+        let rest = text.strip_prefix(path);
+        if !path.is_empty()
+            && rest.is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+        {
             return true;
         }
     }
@@ -372,6 +424,23 @@ fn is_our_program(text: &str) -> bool {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn group_members_are_ours_and_in_the_group() {
+        let table = " 10  10 /usr/local/bin/opencode run --format json\n\
+                     11  10 /usr/bin/vim opencode.txt\n\
+                     12  99 opencode run\n\
+                     13  10 opencode-companion task-worker --job-id x\n";
+        assert_eq!(super::group_members(table, 10), [10, 13]);
+    }
+
+    #[test]
+    fn a_sibling_binary_is_not_ours() {
+        let exe = std::env::current_exe().expect("exe");
+        let exe = exe.to_string_lossy();
+        assert!(super::is_our_program(&format!("{exe} task-worker")));
+        assert!(!super::is_our_program(&format!("{exe}-old task-worker")));
+    }
+
     use super::*;
 
     #[test]
