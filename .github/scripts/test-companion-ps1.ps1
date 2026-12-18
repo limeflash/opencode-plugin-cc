@@ -12,7 +12,9 @@ Write-Host "PowerShell $($PSVersionTable.PSVersion)"
 # 1. Arguments reach the binary exactly as given.
 $env:OPENCODE_COMPANION_BIN = $env:ECHO_ARGS
 $tricky = @('plain', 'a b', 'x"y', '"quoted"', 'C:\dir\', 'C:\dir with space\', '', '$HOME', 'back`tick', '100%', "it's", 'a\\"b', 'привет мир', 'tab	here')
-$got = @((& $Launcher @tricky) | ConvertFrom-Json)
+# Windows PowerShell 5.1's ConvertFrom-Json emits a JSON array as one object: unroll it.
+function Read-JsonArray($Lines) { @((($Lines | Out-String) | ConvertFrom-Json) | ForEach-Object { $_ }) }
+$got = Read-JsonArray (& $Launcher @tricky)
 Check 'argument count' $got.Count $tricky.Count
 for ($i = 0; $i -lt $tricky.Count; $i++) { Check "argument [$($tricky[$i])]" ([string]$got[$i]) $tricky[$i] }
 
@@ -23,7 +25,7 @@ then 100% of 'quoted' text \ backslash; привет
 second line
 '@
 $out = $text | & $Launcher task --write --prompt-file -
-$parsed = @($out | ConvertFrom-Json)
+$parsed = Read-JsonArray $out
 Check 'prompt flags' (@($parsed)[0..2] -join ' ') 'task --write --prompt-file'
 Check 'prompt text' ([string](@($parsed)[-1])) ('FILE:' + ($text -replace "`r`n", "`n"))
 $tmpFile = [string](@($parsed)[3])
