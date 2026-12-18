@@ -1,7 +1,7 @@
 //! Hook entry points (`hook session-start|session-end|stop`), reading hook JSON on stdin.
 //! Hooks never fail the session: errors go to stderr and the exit code is 0.
 
-use std::io::{IsTerminal, Read, Write};
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -73,27 +73,52 @@ fn session_start(input: &Value) -> Result<()> {
     let Some(path) = std::env::var_os("CLAUDE_ENV_FILE") else {
         return Ok(());
     };
-    let mut text = String::new();
+    let mut vars: Vec<(&str, String)> = Vec::new();
     if let Some(id) = session_id(input) {
-        text.push_str(&format!(
-            "export {}={}\n",
-            crate::SESSION_ID_ENV,
-            shell_quote(&id)
-        ));
+        vars.push((crate::SESSION_ID_ENV, id));
     }
     if let Ok(data) = std::env::var(state::PLUGIN_DATA_ENV) {
-        text.push_str(&format!(
-            "export {}={}\n",
-            state::PLUGIN_DATA_ENV,
-            shell_quote(&data)
-        ));
+        vars.push((state::PLUGIN_DATA_ENV, data));
     }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    file.write_all(text.as_bytes())?;
+    // SessionStart fires again on every resume, clear and compaction, and Claude Code prefixes the
+    // file to every Bash command: appending made it grow until Windows refused the command line. So
+    // the file is rewritten with one line per variable of ours; other lines are kept as they are.
+    let old = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let new = env_file_with(&old, &vars);
+    if new != old {
+        std::fs::write(&path, new)?;
+    }
     Ok(())
+}
+
+/// `old` without any `export NAME=` line for the given names (and without blank lines), then one
+/// `export NAME='value'` line for each.
+fn env_file_with(old: &str, vars: &[(&str, String)]) -> String {
+    let ours = |line: &str| {
+        let line = line.trim_start();
+        vars.iter().any(|(name, _)| {
+            line.strip_prefix("export ")
+                .map(str::trim_start)
+                .and_then(|rest| rest.strip_prefix(name))
+                .is_some_and(|rest| rest.starts_with('='))
+        })
+    };
+    let mut text = String::new();
+    for line in old.lines() {
+        if line.trim().is_empty() || ours(line) {
+            continue;
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    for (name, value) in vars {
+        text.push_str(&format!("export {name}={}\n", shell_quote(value)));
+    }
+    text
 }
 
 fn session_end(input: &Value) -> Result<()> {

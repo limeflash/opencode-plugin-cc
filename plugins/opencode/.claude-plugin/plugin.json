@@ -1,6 +1,6 @@
 {
   "name": "opencode",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Use opencode from Claude Code: ask any of its 75+ providers, review your changes read-only with structured findings, or delegate tasks as tracked background jobs. Rust runtime.",
   "author": {
     "name": "limeflash",

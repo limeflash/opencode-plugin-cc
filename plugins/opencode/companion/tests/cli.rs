@@ -442,6 +442,46 @@ fn session_start_writes_the_env_file() {
 }
 
 #[test]
+fn session_start_keeps_the_env_file_small() {
+    // SessionStart runs again on every resume, clear and compaction; the file must not grow.
+    let env = Env::new();
+    let file = env.data.path().join("env.sh");
+    let foreign = "export OTHER_PLUGIN=1\nexport OPENCODE_COMPANION_SESSION_IDX=keep\n";
+    std::fs::write(&file, foreign).expect("seed");
+    let mut sizes = Vec::new();
+    for i in 0..100 {
+        let mut cmd = env.command("answer");
+        cmd.env("CLAUDE_ENV_FILE", &file)
+            .args(["hook", "session-start"])
+            .stdin(Stdio::piped());
+        use std::io::Write;
+        let mut child = cmd.spawn().expect("spawn");
+        // The id changes after the first half, as on /clear: the line must follow it.
+        let id = if i < 50 { "s1" } else { "s2" };
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(format!(r#"{{"session_id":"{id}"}}"#).as_bytes())
+            .expect("write");
+        assert!(child.wait().expect("wait").success());
+        sizes.push(std::fs::metadata(&file).expect("env file").len());
+    }
+    let text = std::fs::read_to_string(&file).expect("env file");
+    let count = |p: &str| text.lines().filter(|l| l.starts_with(p)).count();
+    assert_eq!(count("export OPENCODE_COMPANION_SESSION_ID="), 1, "{text}");
+    assert_eq!(count("export CLAUDE_PLUGIN_DATA="), 1, "{text}");
+    assert!(
+        text.contains("export OPENCODE_COMPANION_SESSION_ID='s2'\n"),
+        "{text}"
+    );
+    assert!(text.starts_with(foreign), "other lines are kept: {text}");
+    assert!(!text.contains("\n\n"), "no blank lines: {text:?}");
+    assert_eq!(sizes[1], sizes[49]);
+    assert_eq!(sizes[50], sizes[99]);
+}
+
+#[test]
 fn usage_and_missing_opencode() {
     let env = Env::new();
     let o = env.run(&["ask"], "answer");

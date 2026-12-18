@@ -1,7 +1,7 @@
 ---
 description: Ask opencode a one-shot question (read-only, runs outside your repo) and return its answer verbatim
 argument-hint: "[--model <model|alias>] [--effort <variant>] [--file <path>]... <question>"
-allowed-tools: Bash(sh:*)
+allowed-tools: Bash(sh:*), PowerShell(& *companion.ps1*)
 ---
 
 Run the question through the opencode companion and return its answer.
@@ -20,6 +20,14 @@ sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" ask '<raw arguments>'
 Pass the user's text as ONE argument without letting the shell touch it: wrap the whole raw argument
 string in single quotes and write every `'` inside it as `'\''` (never double quotes: `$(...)`,
 backticks, `"` and `\` would be expanded or mangled).
+
+Windows: if Bash is unavailable, or the Bash call fails because the shell set-up is too long (an
+error that mentions `CLAUDE_ENV_FILE` or what "the shell on Windows accepts"), run the same command
+once with the `PowerShell` tool instead:
+```powershell
+& "${CLAUDE_PLUGIN_ROOT}/scripts/companion.ps1" ask '<raw arguments>'
+```
+In PowerShell the arguments are also ONE single-quoted word, but a `'` inside is written as `''`.
 
 Rules:
 - Return the command's stdout verbatim. Do not paraphrase, summarise or add commentary.

@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.4 — 2026-12-18
+
+### Fixed
+
+- The `SessionStart` hook no longer appends to `CLAUDE_ENV_FILE`. SessionStart runs again on every
+  resume, `/clear` and compaction, and Claude Code runs that file before each Bash command, so on
+  Windows the file grew until Bash refused to run in the session. The hook now rewrites the file with
+  one line per variable and keeps other lines as they are.
+- On Windows, output read through PowerShell is decoded as UTF-8, not the console code page.
+
+### Added
+
+- `scripts/companion.ps1`, a PowerShell launcher (Windows PowerShell 5.1 and PowerShell 7) with the
+  same download, checksum, build and lock steps as `scripts/companion`. The rescue subagent
+  (`tools: Bash, PowerShell`) and every command fall back to it when Bash is missing or refuses to
+  run. Task text goes in through a single-quoted here-string, so `$`, backticks, quotes, `%` and
+  newlines arrive unchanged.
+- Windows CI checks the PowerShell launcher under 5.1 and 7: argument round-trip, piped prompt text,
+  and download, checksum and cache of the released binary.
+- README: Windows troubleshooting, a `ds` alias example, reviewing a branch in another worktree, and
+  how to override the rescue subagent's model.
+
 ## 0.2.3 — 2026-12-17
 
 ### Fixed

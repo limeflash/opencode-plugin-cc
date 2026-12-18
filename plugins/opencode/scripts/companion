@@ -63,6 +63,16 @@ ownerless=0
 while ! mkdir "$LOCK" 2>/dev/null; do
   [ -x "$BIN" ] && exec "$BIN" "$@"
   owner=$(cat "$LOCK/pid" 2>/dev/null || true)
+  case "$owner" in
+    win:*)
+      # Held by scripts/companion.ps1: a Windows pid is not visible to kill -0 here, so wait it out
+      # (the waited check below gives up after 10 minutes).
+      owner="" ownerless=0
+      sleep 1
+      waited=$((waited + 1))
+      [ "$waited" -lt 600 ] && continue
+      ;;
+  esac
   if [ -n "$owner" ]; then
     ownerless=0
     if ! kill -0 "$owner" 2>/dev/null; then
