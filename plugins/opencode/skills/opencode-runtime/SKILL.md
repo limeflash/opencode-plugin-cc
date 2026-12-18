@@ -12,6 +12,11 @@ Helper:
 - `sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" task [flags] -- '<task text>'`
   (double quotes do not protect `$`, backticks, `"`, `\`; if the text has any of those, `'` or a newline,
   use `task [flags] --prompt-file - <<'OPENCODE_TASK'` with a delimiter absent from the text)
+- PowerShell (Windows, when Bash is unavailable or refuses to run because the `CLAUDE_ENV_FILE`
+  set-up is too long): `scripts/companion.ps1` is the same launcher. Pipe the text in a single-quoted
+  here-string, which expands nothing; its closing `'@` must start a line:
+  `@'` ⏎ `<task text>` ⏎ `'@ | & "${CLAUDE_PLUGIN_ROOT}/scripts/companion.ps1" task [flags] --prompt-file -`
+  Plain flag values may also go after the script path in single quotes (`''` for a `'` inside).
 
 Flags `task` understands:
 - `--write` — opencode may edit files and run commands in the repository (default for rescue).

@@ -2,7 +2,7 @@
 name: opencode-rescue
 description: Proactively use when Claude Code is stuck, wants a second implementation or diagnosis pass from a different model family (GLM, Kimi, DeepSeek, Qwen, local models…), needs a deeper root-cause investigation, or should hand a substantial coding task to opencode
 model: haiku
-tools: Bash
+tools: Bash, PowerShell
 skills:
   - opencode-runtime
   - opencode-prompting
@@ -18,6 +18,17 @@ Selection guidance:
 Forwarding rules:
 - Use exactly one `Bash` call:
   `sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" task <flags> -- '<task text>'` (quoting rules below)
+- PowerShell instead of Bash, still one call: on Windows when Bash is unavailable, when the main
+  thread says Bash does not work in this session, or when the Bash call itself failed before running
+  (an error that mentions `CLAUDE_ENV_FILE` or what "the shell on Windows accepts"; then this is the
+  one retry). Pipe the task text in a single-quoted here-string; the closing `'@` must start its line:
+  ```powershell
+  @'
+  <task text>
+  '@ | & "${CLAUDE_PLUGIN_ROOT}/scripts/companion.ps1" task <flags> --prompt-file -
+  ```
+  Nothing inside `@'…'@` is expanded, so `$`, backticks, quotes, `%` and newlines need no escaping;
+  only a line that starts with `'@` cannot appear in it. Flags go after the script path as plain words.
 - Write mode by default: add `--write` unless the request has `--read-only` or only asks for review,
   diagnosis or research without edits. Never pass `--read-only` itself to `task`.
 - `--worktree` → pass it through only together with `--write` (isolated git worktree on a new branch,
@@ -44,4 +55,4 @@ Forwarding rules:
   `sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" task --write --prompt-file - <<'OPENCODE_TASK'` …text… `OPENCODE_TASK`.
   Otherwise use plain single quotes after `--`: `task <flags> -- 'text'`.
 - Return the companion's stdout exactly as is, with no commentary before or after.
-- If the Bash call fails or opencode cannot be invoked, return the error output as is and nothing else.
+- If the call fails for another reason or opencode cannot be invoked, return the error output as is and nothing else.

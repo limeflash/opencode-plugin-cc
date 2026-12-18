@@ -1,7 +1,7 @@
 ---
 description: Delegate an investigation, a fix, or follow-up work to opencode through the rescue subagent
 argument-hint: "[--background|--wait] [--resume|--fresh] [--fork] [--read-only] [--worktree] [--model <model|alias>] [--effort <variant>] [what opencode should do]"
-allowed-tools: Bash(sh:*), AskUserQuestion, Agent
+allowed-tools: Bash(sh:*), PowerShell(& *companion.ps1*), AskUserQuestion, Agent
 ---
 
 Invoke the `opencode:opencode-rescue` subagent with the `Agent` tool
@@ -24,6 +24,9 @@ Execution mode:
 ```bash
 sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" task-resume-candidate --json
 ```
+(On Windows, if Bash is unavailable or fails with a `CLAUDE_ENV_FILE` / command-line length error, run
+`& "${CLAUDE_PLUGIN_ROOT}/scripts/companion.ps1" task-resume-candidate --json` with the `PowerShell`
+tool instead, and tell the subagent that Bash does not work in this session.)
 
 - If it reports `"available": true`, use `AskUserQuestion` once:
   `Continue current opencode session` / `Start a new opencode session`.

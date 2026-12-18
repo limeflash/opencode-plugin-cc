@@ -117,7 +117,18 @@ That's it. Try it:
 ```
 
 The default model, gate model and aliases belong to **you, not the repository**. Set them once and they
-apply in every project.
+apply in every project. For example, to make DeepSeek V4.1 Flash the default under a short name:
+`/opencode:setup --alias ds=opencode/deepseek-v4.1-flash-free --default-model ds`, then
+`--model ds` works in every command.
+
+To review a branch that lives in another worktree, point the review there:
+`/opencode:review --cwd <path to the worktree> --base origin/main`.
+
+The rescue subagent itself (the thin Claude wrapper that forwards the task) runs on Haiku, which is
+enough for forwarding. To run it on another Claude model, set `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` in
+your Claude Code settings. That forces one model for all subagents. A plain
+`CLAUDE_CODE_SUBAGENT_MODEL` does not override a subagent's own `model:` line. This does not change
+the opencode model doing the work.
 
 ### Stop-time review gate
 
@@ -239,6 +250,25 @@ error as it happens and stops after 2 minutes with no progress. To fix it, check
 
 If you have set no default model, opencode uses its own default from `~/.config/opencode`. Run
 `/opencode:setup --default-model <provider/model>`. `/opencode:models` lists what is available.
+
+</details>
+
+<details>
+<summary><b>Windows: Bash refuses to run ("the shell on Windows accepts", <code>CLAUDE_ENV_FILE</code>)</b></summary>
+
+Claude Code runs every `SessionStart` hook's environment file before each Bash command. On Windows a
+plugin that appends to that file on every resume, `/clear` and compaction eventually makes the command
+longer than Windows allows, and Bash stops working for the whole session. Since 0.2.4 this plugin
+rewrites its file instead of appending to it, but another plugin can still cause it.
+
+The plugin then falls back to PowerShell. Its commands and the rescue subagent run
+`scripts/companion.ps1`, the same launcher for Windows PowerShell 5.1 and PowerShell 7. It shares the
+cached binary with the Bash launcher. Its hooks (session tracking, the stop-time review gate) still
+need Git Bash. To clear the error itself, start a new session, or remove the long
+`sessionstart-hook-*.sh` file of the plugin that grows it.
+
+If PowerShell does not get the hook's session id, the plugin cannot tell this Claude session's jobs
+apart. `/opencode:status` then lists every job in the repository, and `--resume` continues the newest one.
 
 </details>
 

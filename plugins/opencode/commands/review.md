@@ -2,7 +2,7 @@
 description: Run an opencode code review of your local git changes (read-only, structured findings)
 argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <model|alias>] [--effort <variant>]'
 disable-model-invocation: true
-allowed-tools: Read, Glob, Grep, Bash(sh:*), Bash(git:*), AskUserQuestion
+allowed-tools: Read, Glob, Grep, Bash(sh:*), PowerShell(& *companion.ps1*), Bash(git:*), AskUserQuestion
 ---
 
 Run an opencode review through the companion.
@@ -33,7 +33,15 @@ sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" review '<arguments without --wait>'
 Pass the arguments as ONE single-quoted word (escape each `'` inside as `'\''`); never use double quotes, which would expand `$(...)`, backticks, `"` and `\` in the user's text. `--wait` is Claude-side only: drop it before forwarding.
 Return stdout verbatim. Do not fix anything it reports.
 
-Background (`--background` or chosen "Run in background"): run the same command in a normal foreground
+Windows: if Bash is unavailable, or the Bash call fails because the shell set-up is too long (an
+error that mentions `CLAUDE_ENV_FILE` or what "the shell on Windows accepts"), run the same command
+once with the `PowerShell` tool instead:
+```powershell
+& "${CLAUDE_PLUGIN_ROOT}/scripts/companion.ps1" review '<arguments without --wait>'
+```
+In PowerShell the arguments are also ONE single-quoted word, but a `'` inside is written as `''`.
+
+Background (`--background` or chosen "Run in background"): run the same command (Bash, or PowerShell as above) in a normal foreground
 Bash call (do NOT use `run_in_background`) with `--background` in the arguments. The companion starts its
 own tracked worker and returns a job id at once. Report the job id and tell the user:
 "opencode review started in the background. Check `/opencode:status` for progress."

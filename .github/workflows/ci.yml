@@ -69,6 +69,22 @@ jobs:
           CLAUDE_PLUGIN_DATA="$RUNNER_TEMP/build" sh "$plugin/scripts/companion" help | grep -q adversarial-review
           ls "$RUNNER_TEMP/build/bin/0.0.0-ci"
 
+      # The PowerShell launcher, for Windows sessions where Bash is missing or unusable: arguments and
+      # piped prompt text arrive intact, and a released binary is downloaded, verified and cached.
+      - name: PowerShell launcher (Windows PowerShell 5.1 and PowerShell 7)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build --quiet --locked --example echo_args --manifest-path plugins/opencode/companion/Cargo.toml
+          export ECHO_ARGS="$(cygpath -w "$PWD/plugins/opencode/companion/target/debug/examples/echo_args.exe")"
+          # The newest published release, for the download check.
+          export RELEASED_VERSION=$(gh release view --repo "${{ github.repository }}" --json tagName --jq '.tagName | ltrimstr("v")')
+          unset OPENCODE_COMPANION_BIN CLAUDE_PLUGIN_DATA
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .github/scripts/test-companion-ps1.ps1
+          pwsh -NoProfile -File .github/scripts/test-companion-ps1.ps1
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   plugin:
     runs-on: ubuntu-latest
     steps:
