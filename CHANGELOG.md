@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- OpenAI Codex CLI support: a `.codex-plugin` manifest, an `.agents/plugins/marketplace.json` marketplace and Codex skills (`$opencode-review`, `$opencode-adversarial-review`, `$opencode-ask`, `$opencode-rescue`, `$opencode-status`, `$opencode-result`, `$opencode-cancel`, `$opencode-models`, `$opencode-setup`) that wrap the same companion launcher.
+
 ## 0.2.4 — 2026-12-18
 
 ### Fixed
