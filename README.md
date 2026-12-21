@@ -78,6 +78,15 @@ That's it. Try it:
 > If there is no prebuilt binary for your platform, it builds one with `cargo` (Rust 1.89+). You need
 > Git for reviews and worktrees.
 
+## Install in Codex
+
+```
+codex plugin marketplace add limeflash/opencode-plugin-cc
+codex plugin add opencode@limeflash-opencode
+```
+
+In Codex the commands are skills: `$opencode-review`, `$opencode-rescue`, `$opencode-ask`, `$opencode-status`, and so on. Codex asks to run them outside its sandbox because opencode needs the network; the stop-time review gate and session tracking are Claude Code only.
+
 ## Commands
 
 | Command | What it does |
