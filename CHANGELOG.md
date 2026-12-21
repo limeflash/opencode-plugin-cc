@@ -1,10 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.2.5 — 2026-12-21
 
 ### Added
 
 - OpenAI Codex CLI support: a `.codex-plugin` manifest, an `.agents/plugins/marketplace.json` marketplace and Codex skills (`$opencode-review`, `$opencode-adversarial-review`, `$opencode-ask`, `$opencode-rescue`, `$opencode-status`, `$opencode-result`, `$opencode-cancel`, `$opencode-models`, `$opencode-setup`) that wrap the same companion launcher.
+
+### Fixed
+
+- PowerShell: typographic single quotes (`‘`, `’`, `‚`, `‛`) also end a string, so every single-quote mark in the arguments is doubled, not only `'`.
+- PowerShell: task text goes in a plain single-quoted string piped in, not a here-string, which any line starting with `'@` (or `’@`) ends early.
+- `adversarial-review`: `--background` must come first, before any focus text, where it was read as focus text and the review ran in the foreground.
+- The rescue heredoc example no longer hard-codes `--write` (`task <flags> --prompt-file -`).
+- `/opencode:setup` passes the raw arguments in single quotes, so the shell no longer expands `$`, backticks or `\` in them.
+- The PowerShell launcher deletes its prompt temp file on every exit path, and install cleanup removes a partial `.build-ps-*` file.
+- Both launchers share the install lock safely: another launcher's lock is taken over only after 30 minutes, a dead owner's at once, a pid-less one after 30 seconds, and each removes the lock only if it still owns it.
+- The `SessionStart` hook rewrites `CLAUDE_ENV_FILE` through a temp file and rename, so a reader never sees a half-written file.
 
 ## 0.2.4 — 2026-12-18
 

@@ -27,7 +27,7 @@ once with the `PowerShell` tool instead:
 ```powershell
 & "${CLAUDE_PLUGIN_ROOT}/scripts/companion.ps1" ask '<raw arguments>'
 ```
-In PowerShell the arguments are also ONE single-quoted word, but a `'` inside is written as `''`.
+In PowerShell the arguments are also ONE single-quoted word, but every single-quote mark inside — `'`, `‘`, `’`, `‚` or `‛` — is doubled (`'` → `''`, `’` → `’’`, …).
 
 Rules:
 - Return the command's stdout verbatim. Do not paraphrase, summarise or add commentary.

@@ -21,14 +21,13 @@ Forwarding rules:
 - PowerShell instead of Bash, still one call: on Windows when Bash is unavailable, when the main
   thread says Bash does not work in this session, or when the Bash call itself failed before running
   (an error that mentions `CLAUDE_ENV_FILE` or what "the shell on Windows accepts"; then this is the
-  one retry). Pipe the task text in a single-quoted here-string; the closing `'@` must start its line:
+  one retry). Pipe the task text in a plain single-quoted string; it may span several lines, and every
+  single-quote mark inside — `'`, `‘`, `’`, `‚` or `‛` — is doubled (`'` → `''`, `’` → `’’`, …):
   ```powershell
-  @'
-  <task text>
-  '@ | & "${CLAUDE_PLUGIN_ROOT}/scripts/companion.ps1" task <flags> --prompt-file -
+  '<task text, every single-quote mark doubled>' | & "${CLAUDE_PLUGIN_ROOT}/scripts/companion.ps1" task <flags> --prompt-file -
   ```
-  Nothing inside `@'…'@` is expanded, so `$`, backticks, quotes, `%` and newlines need no escaping;
-  only a line that starts with `'@` cannot appear in it. Flags go after the script path as plain words.
+  Nothing inside single quotes is expanded, so `$`, backticks, double quotes, `%` and newlines need no
+  escaping; only the single-quote marks are doubled. Flags go after the script path as plain words.
 - Write mode by default: add `--write` unless the request has `--read-only` or only asks for review,
   diagnosis or research without edits. Never pass `--read-only` itself to `task`.
 - `--worktree` → pass it through only together with `--write` (isolated git worktree on a new branch,
@@ -52,7 +51,7 @@ Forwarding rules:
 - Preserve the user's task text apart from stripping routing flags. Double quotes do NOT protect `$`, backticks, `"` or `\`.
   If the text contains any of `$`, a backtick, `"`, `\`, `'` or a newline, pass it through a
   single-quoted heredoc, with a delimiter that does not occur in the text:
-  `sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" task --write --prompt-file - <<'OPENCODE_TASK'` …text… `OPENCODE_TASK`.
+  `sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" task <flags> --prompt-file - <<'OPENCODE_TASK'` …text… `OPENCODE_TASK`.
   Otherwise use plain single quotes after `--`: `task <flags> -- 'text'`.
 - Return the companion's stdout exactly as is, with no commentary before or after.
 - If the call fails for another reason or opencode cannot be invoked, return the error output as is and nothing else.

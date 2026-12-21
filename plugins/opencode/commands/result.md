@@ -19,7 +19,7 @@ once with the `PowerShell` tool instead:
 ```powershell
 & "${CLAUDE_PLUGIN_ROOT}/scripts/companion.ps1" result '<arguments>'
 ```
-In PowerShell the arguments are also ONE single-quoted word, but a `'` inside is written as `''`.
+In PowerShell the arguments are also ONE single-quoted word, but every single-quote mark inside — `'`, `‘`, `’`, `‚` or `‛` — is doubled (`'` → `''`, `’` → `’’`, …).
 
 Present the full output. Do not summarise or condense it. Keep:
 - job id, status, model, tokens and cost;

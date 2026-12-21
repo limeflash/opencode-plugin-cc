@@ -16,7 +16,7 @@ sh "<plugin root>/scripts/companion" setup '<arguments> --json'
 
 Escalation: run this command with escalated permissions (outside the Codex sandbox); justification: `opencode needs network access and its own data directory`.
 
-Windows: if `sh` is not available, run in PowerShell instead (a `'` inside is written as `''`):
+Windows: if `sh` is not available, run in PowerShell instead (every single-quote mark inside — `'`, `‘`, `’`, `‚` or `‛` — is doubled: `'` → `''`, `’` → `’’`, …):
 ```powershell
 & "<plugin root>/scripts/companion.ps1" setup '<arguments> --json'
 ```

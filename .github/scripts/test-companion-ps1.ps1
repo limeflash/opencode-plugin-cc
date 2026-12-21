@@ -30,6 +30,22 @@ Check 'prompt flags' (@($parsed)[0..2] -join ' ') 'task --write --prompt-file'
 Check 'prompt text' ([string](@($parsed)[-1])) ('FILE:' + ($text -replace "`r`n", "`n"))
 $tmpFile = [string](@($parsed)[3])
 Check 'prompt file removed' (Test-Path -LiteralPath $tmpFile) $false
+
+# 2b. Typographic single quotes end a PowerShell string too, so they are doubled like '.
+$smart = 'it’’s ‘‘quoted’’ and ''plain'' $HOME `x'
+$want = 'it' + [char]0x2019 + 's ' + [char]0x2018 + 'quoted' + [char]0x2019 + ' and ''plain'' $HOME ' + [char]0x60 + 'x'
+$got = Read-JsonArray (& $Launcher $smart)
+Check 'smart single quotes' ([string](@($got)[0])) $want
+
+# 2c. A plain multi-line single-quoted string piped in: no here-string, so a line starting with '@
+# cannot end it early; doubled quote marks arrive undoubled.
+$text = 'first
+''@ not the end
+’’@ nor this
+last'
+$parsed = Read-JsonArray ($text | & $Launcher task --write --prompt-file -)
+$want = 'first' + "`n" + [char]0x27 + '@ not the end' + "`n" + [char]0x2019 + '@ nor this' + "`n" + 'last'
+Check 'smart quote prompt text' ([string](@($parsed)[-1])) ('FILE:' + $want)
 Remove-Item Env:\OPENCODE_COMPANION_BIN
 
 # 3. A released version is downloaded, verified and cached (plugin.json pinned to a released version).
