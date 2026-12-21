@@ -15,7 +15,7 @@ Execution mode:
 - Otherwise estimate the size (`git status --short --untracked-files=all`, `git diff --shortstat --cached`, `git diff --shortstat`; with `--base <ref>`: `git diff --shortstat <ref>...HEAD`). Untracked files count as reviewable work. For a clearly tiny change (about 1–2 files) run in the foreground; for a larger change add `--background`.
 - Only say there is nothing to review when the relevant scope is really empty.
 
-Run (the raw arguments as ONE single-quoted word, each `'` inside written as `'\''`; never double quotes, which would expand `$(...)`, backticks, `"` and `\`). Put `--background` inside the same quoted word when backgrounding, e.g. `review '<args> --background'`:
+Run (the raw arguments as ONE single-quoted word, each `'` inside written as `'\''`; never double quotes, which would expand `$(...)`, backticks, `"` and `\`). Put `--background` first inside the same quoted word when backgrounding, e.g. `review '--background <args>'`:
 
 ```bash
 sh "<plugin root>/scripts/companion" review '<raw arguments>'
@@ -23,7 +23,7 @@ sh "<plugin root>/scripts/companion" review '<raw arguments>'
 
 Escalation: run this command with escalated permissions (outside the Codex sandbox); justification: `opencode needs network access and its own data directory`.
 
-Windows: if `sh` is not available, run in PowerShell instead (a `'` inside is written as `''`):
+Windows: if `sh` is not available, run in PowerShell instead (every single-quote mark inside — `'`, `‘`, `’`, `‚` or `‛` — is doubled: `'` → `''`, `’` → `’’`, …):
 ```powershell
 & "<plugin root>/scripts/companion.ps1" review '<raw arguments>'
 ```

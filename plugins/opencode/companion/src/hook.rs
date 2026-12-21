@@ -2,7 +2,7 @@
 //! Hooks never fail the session: errors go to stderr and the exit code is 0.
 
 use std::io::{IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -73,6 +73,7 @@ fn session_start(input: &Value) -> Result<()> {
     let Some(path) = std::env::var_os("CLAUDE_ENV_FILE") else {
         return Ok(());
     };
+    let path = PathBuf::from(path);
     let mut vars: Vec<(&str, String)> = Vec::new();
     if let Some(id) = session_id(input) {
         vars.push((crate::SESSION_ID_ENV, id));
@@ -90,7 +91,23 @@ fn session_start(input: &Value) -> Result<()> {
     };
     let new = env_file_with(&old, &vars);
     if new != old {
-        std::fs::write(&path, new)?;
+        write_atomic(&path, &new)?;
+    }
+    Ok(())
+}
+
+/// Writes `text` to a sibling temp file and renames it over `path`: Claude Code runs the env file
+/// before each Bash command, and a reader must never see half of it.
+fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "env".to_owned());
+    let tmp = path.with_file_name(format!("{name}.opencode-{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
     Ok(())
 }

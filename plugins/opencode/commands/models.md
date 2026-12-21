@@ -19,7 +19,7 @@ once with the `PowerShell` tool instead:
 ```powershell
 & "${CLAUDE_PLUGIN_ROOT}/scripts/companion.ps1" models '<arguments>'
 ```
-In PowerShell the arguments are also ONE single-quoted word, but a `'` inside is written as `''`.
+In PowerShell the arguments are also ONE single-quoted word, but every single-quote mark inside — `'`, `‘`, `’`, `‚` or `‛` — is doubled (`'` → `''`, `’` → `’’`, …).
 
 Present the output as is. To set a default or an alias the user runs
 `/opencode:setup --default-model <provider/model>` or `/opencode:setup --alias <name>=<provider/model>`.

@@ -19,7 +19,7 @@ once with the `PowerShell` tool instead:
 ```powershell
 & "${CLAUDE_PLUGIN_ROOT}/scripts/companion.ps1" status '<arguments>'
 ```
-In PowerShell the arguments are also ONE single-quoted word, but a `'` inside is written as `''`.
+In PowerShell the arguments are also ONE single-quoted word, but every single-quote mark inside — `'`, `‘`, `’`, `‚` or `‛` — is doubled (`'` → `''`, `’` → `’’`, …).
 
 Without a job id: present the output as one compact Markdown table of this session's jobs (all jobs with
 `--all`). Keep job id, kind, status, phase, elapsed, model, tokens/cost, summary and follow-up commands.

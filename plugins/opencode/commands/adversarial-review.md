@@ -35,9 +35,11 @@ once with the `PowerShell` tool instead:
 ```powershell
 & "${CLAUDE_PLUGIN_ROOT}/scripts/companion.ps1" adversarial-review '<arguments without --wait>'
 ```
-In PowerShell the arguments are also ONE single-quoted word, but a `'` inside is written as `''`.
+In PowerShell the arguments are also ONE single-quoted word, but every single-quote mark inside — `'`, `‘`, `’`, `‚` or `‛` — is doubled (`'` → `''`, `’` → `’’`, …).
 
 Background: run the same command (Bash, or PowerShell as above) in a normal foreground Bash call (do NOT use `run_in_background`) with
-`--background` in the arguments. The companion starts its own tracked worker and returns a job id at
+`adversarial-review '--background <arguments>'`. `--background` must come FIRST, before any focus text:
+everything after the first free word is focus text, so a `--background` there is ignored and the run
+stays in the foreground. The companion starts its own tracked worker and returns a job id at
 once. Report the job id and tell the user: "opencode adversarial review started in the background.
 Check `/opencode:status` for progress."

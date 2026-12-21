@@ -32,11 +32,9 @@ sh "<plugin root>/scripts/companion" task <flags> -- '<task text>'
 
 Escalation: run this command (and `task-resume-candidate`) with escalated permissions (outside the Codex sandbox); justification: `opencode needs network access and its own data directory`.
 
-Windows: if `sh` is not available, run in PowerShell instead (a `'` inside is written as `''`; nothing inside `@'…'@` is expanded, so `$`, backticks, quotes, `%` and newlines need no escaping, and the closing `'@` must start its own line):
+Windows: if `sh` is not available, run in PowerShell instead. Every single-quote mark inside — `'`, `‘`, `’`, `‚` or `‛` — is doubled (`'` → `''`, `’` → `’’`, …), and the string may span several lines. Nothing inside single quotes is expanded, so `$`, backticks, double quotes, `%` and newlines need no escaping:
 ```powershell
-@'
-<task text>
-'@ | & "<plugin root>/scripts/companion.ps1" task <flags> --prompt-file -
+'<task text, every single-quote mark doubled>' | & "<plugin root>/scripts/companion.ps1" task <flags> --prompt-file -
 ```
 
 Output:

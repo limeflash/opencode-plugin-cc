@@ -479,6 +479,13 @@ fn session_start_keeps_the_env_file_small() {
     assert!(!text.contains("\n\n"), "no blank lines: {text:?}");
     assert_eq!(sizes[1], sizes[49]);
     assert_eq!(sizes[50], sizes[99]);
+    let temps: Vec<_> = std::fs::read_dir(env.data.path())
+        .expect("data dir")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    assert!(temps.is_empty(), "no temp files left: {temps:?}");
 }
 
 #[test]

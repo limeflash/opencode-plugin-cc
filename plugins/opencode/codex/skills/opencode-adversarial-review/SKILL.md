@@ -15,7 +15,7 @@ Execution mode:
 - Otherwise size the change (`git status --short --untracked-files=all`, `git diff --shortstat --cached`, `git diff --shortstat`; with `--base <ref>`: `git diff --shortstat <ref>...HEAD`). Untracked files count as reviewable work. Run in the foreground for a clearly tiny change (about 1–2 files); add `--background` for a larger change.
 - Only say there is nothing to review when the relevant scope is really empty.
 
-Run (the raw arguments as ONE single-quoted word, each `'` inside written as `'\''`; never double quotes, which would expand `$(...)`, backticks, `"` and `\`). Put `--background` inside the same quoted word when backgrounding:
+Run (the raw arguments as ONE single-quoted word, each `'` inside written as `'\''`; never double quotes, which would expand `$(...)`, backticks, `"` and `\`). Put `--background` FIRST inside the same quoted word when backgrounding, before any focus text — everything after the first free word is focus text, so a `--background` there is ignored and the run stays in the foreground: `adversarial-review '--background <arguments>'`.
 
 ```bash
 sh "<plugin root>/scripts/companion" adversarial-review '<raw arguments>'
@@ -23,7 +23,7 @@ sh "<plugin root>/scripts/companion" adversarial-review '<raw arguments>'
 
 Escalation: run this command with escalated permissions (outside the Codex sandbox); justification: `opencode needs network access and its own data directory`.
 
-Windows: if `sh` is not available, run in PowerShell instead (a `'` inside is written as `''`):
+Windows: if `sh` is not available, run in PowerShell instead (every single-quote mark inside — `'`, `‘`, `’`, `‚` or `‛` — is doubled: `'` → `''`, `’` → `’’`, …):
 ```powershell
 & "<plugin root>/scripts/companion.ps1" adversarial-review '<raw arguments>'
 ```
