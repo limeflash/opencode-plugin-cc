@@ -1115,7 +1115,8 @@ fn cmd_task(rest: &[OsString]) -> Result<i32> {
         // It goes on codex's command line, where a leading dash would make it an option.
         let plain = |s: &String| {
             s.starts_with(|c: char| c.is_ascii_alphanumeric())
-                && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
         };
         if let Some(s) = session.as_ref().filter(|s| !plain(s)) {
             return usage(format!("invalid Codex session id {s}"));
