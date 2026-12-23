@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The log of a Codex job no longer has an empty `exec` line after each command.
+
 ## 0.3.0 — 2026-12-23
 
 ### Changed: the plugin is now called `relay`
