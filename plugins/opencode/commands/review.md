@@ -1,6 +1,6 @@
 ---
 description: Run an opencode code review of your local git changes (read-only, structured findings)
-argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <model|alias>] [--effort <variant>]'
+argument-hint: '[--wait|--background] [--engine codex] [--base <ref>] [--scope auto|working-tree|branch] [--model <model|alias>] [--effort <variant>]'
 disable-model-invocation: true
 allowed-tools: Read, Glob, Grep, Bash(sh:*), PowerShell(& *companion.ps1*), Bash(git:*), AskUserQuestion
 ---

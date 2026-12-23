@@ -1,6 +1,6 @@
 ---
 description: Check that opencode is installed and signed in, set the default model and aliases, and toggle the stop-time review gate
-argument-hint: '[--enable-review-gate|--disable-review-gate] [--default-model <m>] [--gate-model <m>] [--alias <name>=<provider/model>] [--unalias <name>]'
+argument-hint: '[--enable-review-gate|--disable-review-gate] [--default-model <m>] [--gate-model <m>] [--alias <name>=<provider/model>] [--unalias <name>] [--codex-model <m>] [--codex-effort <e>] [--codex-env NAME=VALUE] [--codex-unset-env NAME] [--codex-command-timeout <seconds>]'
 allowed-tools: Bash(sh:*), PowerShell(& *companion.ps1*), Bash(npm:*), AskUserQuestion
 ---
 
@@ -29,6 +29,7 @@ If opencode is installed or npm is missing, do not ask about installing.
 
 Output:
 - Present the final setup report readably: readiness, opencode version and path, providers, default
-  model, aliases, review gate, actions taken, next steps.
+  model, aliases, review gate, Codex (optional: a missing Codex is not a problem), actions taken, next
+  steps.
 - If no provider is signed in, keep the guidance to run `!opencode auth login` (the `!` runs it in the
   user's terminal; never ask for or handle API keys yourself).

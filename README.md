@@ -94,6 +94,8 @@ In Codex the commands are skills: `$opencode-review`, `$opencode-rescue`, `$open
 | **`/opencode:review`** | Reviews your local changes. Returns structured findings: severity, `file:line`, confidence, recommendation. |
 | **`/opencode:adversarial-review`** `[focus]` | Challenges the approach, design choices and assumptions, not only the lines. |
 | **`/opencode:rescue`** `<task>` | Delegates an investigation or a fix. Writes in place by default. `--read-only` forbids writes; `--worktree` writes on a separate branch. |
+| **`/opencode:codex`** `<task>` | The same with the Codex CLI. See [Codex as a second engine](#codex-as-a-second-engine). |
+| **`/opencode:image`** `<what to draw>` | Makes or edits a picture with ChatGPT's image generation, through Codex. |
 | **`/opencode:ask`** `<question>` | One-shot question in a throwaway directory, outside your repo. Attach files with `--file`. |
 | **`/opencode:status`** `[id]` | Running and recent jobs: phase, elapsed time, model, tokens, cost. |
 | **`/opencode:result`** `[id]` | The stored output of a finished job. |
@@ -109,6 +111,7 @@ In Codex the commands are skills: `$opencode-review`, `$opencode-rescue`, `$open
 | `--model <m>` | all runs | `provider/model`, an alias, or a unique fragment of a model name |
 | `--effort <variant>` | ask, review, rescue | provider reasoning-effort variant |
 | `--background` / `--wait` | review, adversarial-review, rescue | run detached and check `/opencode:status`, or block until done |
+| `--engine codex` | ask, reviews | use the Codex CLI instead of opencode |
 | `--base <ref>`, `--scope auto\|working-tree\|branch` | reviews | what to review; `auto` picks uncommitted changes, else the branch against its base |
 | `--resume` / `--fresh` | rescue | continue the last opencode session of this Claude session, or start over |
 | `--fork` | rescue | continue a copy of the last session (try another way; the original stays as it was) |
@@ -138,6 +141,37 @@ enough for forwarding. To run it on another Claude model, set `CLAUDE_CODE_SUBAG
 your Claude Code settings. That forces one model for all subagents. A plain
 `CLAUDE_CODE_SUBAGENT_MODEL` does not override a subagent's own `model:` line. This does not change
 the opencode model doing the work.
+
+### Codex as a second engine
+
+Needs the [Codex CLI](https://github.com/openai/codex) (`npm i -g @openai/codex`, then `codex login`).
+Jobs, status, results, cancelling, `--resume`, `--fork` and `--worktree` work the same way.
+
+```
+/opencode:codex fix the failing test in parser_test.go
+/opencode:codex --effort medium --worktree add pagination to the orders API
+/opencode:review --engine codex --base main
+/opencode:image --out assets/logo.png a flat green lime on white
+```
+
+- **Model and effort are always explicit:** `gpt-6.1-terra` with `low`, unless the run or
+  `/opencode:setup --codex-model … --codex-effort …` says otherwise. A Sol model has to be named in the
+  run itself. After a failure the model is not changed; the error says which one failed.
+- **Sandbox:** `read-only`, or `workspace-write` for write tasks. Never `danger-full-access`.
+- **Its own temp directory.** Codex's Windows sandbox grants rights on the workspace and on all of
+  `TEMP`, file by file, which takes minutes when `TEMP` is large. Each workspace has one small temp
+  directory for Codex, emptied only when none of its Codex jobs is running.
+- **Windows: the sandbox is prepared first.** Commands that start in parallel in a new folder overwrite
+  each other's rights ([#67602](https://github.com/openai/codex/issues/67602),
+  [#64271](https://github.com/openai/codex/issues/64271)): in our measurements 4 of 10 runs lost
+  writes, and none after one command had run alone. The first time in a large folder takes longer.
+- **Hung commands.** When a command gives no result for 10 minutes and nothing else happens, the run is
+  stopped with the reason. Change the limit with `--command-timeout <seconds>` or
+  `/opencode:setup --codex-command-timeout <seconds>`. Only the run's own processes are stopped.
+- **Go and other tools.** The sandbox has no network. `GOPROXY=off` is the default, so a missing
+  toolchain or module is an error at once instead of a wait; everything already downloaded works. Set
+  your own with `--env NAME=VALUE` or, for every run, `/opencode:setup --codex-env NAME=VALUE`. Do not
+  put secrets there: they are stored in plain text.
 
 ### Stop-time review gate
 
@@ -240,10 +274,22 @@ design. The table shows what it adds.
 | Secret redaction of everything sent | — | ✅ |
 | Tokens and cost per job | — | ✅ |
 | Provider stall detection | — | ✅ |
+| Codex on Windows without the shared `TEMP`, hung-command detection | — | ✅ |
+| Image generation through ChatGPT | — | ✅ |
+| Move a Claude session into Codex (`transfer`) | ✅ | — |
 | Dead workers marked failed instead of "running" forever | — | ✅ |
 | Runtime | Node | single Rust binary |
 
 ## Troubleshooting
+
+<details>
+<summary><b>"A command gave no result for …s, so this Codex run was stopped"</b></summary>
+
+The error names the command. If it is just slow, raise the limit with `--command-timeout`. If it waits
+for the network, it cannot finish in the sandbox: download what it needs first, outside Codex. The
+session is kept, so `/opencode:codex --resume` continues it.
+
+</details>
 
 <details>
 <summary><b>A run says "The model provider keeps failing …"</b></summary>
@@ -294,10 +340,11 @@ Install opencode with `npm i -g opencode-ai` and make sure it is on `PATH`. Alte
 
 | Path under `$CLAUDE_PLUGIN_DATA` | Contents |
 |---|---|
-| `config.json` | default model, gate model, aliases, model-list cache |
+| `config.json` | default model, gate model, aliases, model-list cache, Codex settings |
 | `state/<repo>-<hash>/state.json` | review-gate switch, job summaries |
 | `state/<repo>-<hash>/jobs/` | full job records and progress logs |
 | `state/<repo>-<hash>/worktrees/` | `--worktree` checkouts |
+| `state/<repo>-<hash>/codex-tmp/` | Codex's temp directory on Windows (elsewhere `codex-<hash>` in the system temp) |
 | `bin/<version>/` | the companion binary |
 
 </details>

@@ -1,6 +1,6 @@
 ---
 description: Ask opencode a one-shot question (read-only, runs outside your repo) and return its answer verbatim
-argument-hint: "[--model <model|alias>] [--effort <variant>] [--file <path>]... <question>"
+argument-hint: "[--engine codex] [--model <model|alias>] [--effort <variant>] [--file <path>]... <question>"
 allowed-tools: Bash(sh:*), PowerShell(& *companion.ps1*)
 ---
 
@@ -33,4 +33,6 @@ Rules:
 - Return the command's stdout verbatim. Do not paraphrase, summarise or add commentary.
 - opencode runs in a throwaway temp directory with a read-only tool allowlist: it cannot see or
   change the repository. Files the user names with `--file` are copied in for it to read.
+- With `--engine codex` the Codex CLI answers instead, in its read-only sandbox (it can still read
+  files elsewhere on the disk).
 - If the output says opencode is missing or has no provider, tell the user to run `/opencode:setup`.
