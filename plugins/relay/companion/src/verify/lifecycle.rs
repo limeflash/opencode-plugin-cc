@@ -169,9 +169,9 @@ impl State {
     }
 
     fn kill_orphans(&mut self, group: u32) {
-        for w in 0..2 {
+        for (w, engine) in self.engines.iter_mut().enumerate() {
             if pid(w) == group {
-                self.engines[w] = false;
+                *engine = false;
             }
         }
     }
