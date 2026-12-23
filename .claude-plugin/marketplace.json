@@ -1,23 +1,23 @@
 {
-  "name": "limeflash-opencode",
+  "name": "limeflash",
   "owner": {
     "name": "limeflash",
     "url": "https://github.com/limeflash"
   },
   "metadata": {
-    "description": "Use opencode (75+ providers: GLM, Kimi, DeepSeek, Qwen, local models…) from Claude Code for reviews and delegated tasks.",
-    "version": "0.2.5"
+    "description": "Hand work from Claude Code to other coding agents: opencode or OpenAI Codex.",
+    "version": "0.3.0"
   },
   "plugins": [
     {
-      "name": "opencode",
-      "description": "Ask opencode, run read-only structured code reviews (balanced or adversarial), delegate work as tracked background jobs with resume, cancel and isolated worktrees, and an optional stop-time review gate. Rust runtime.",
-      "version": "0.2.5",
+      "name": "relay",
+      "description": "Hand work from Claude Code to other coding agents: opencode (75+ providers) or OpenAI Codex. Read-only code reviews with structured findings, tasks as tracked background jobs, isolated worktrees, image generation. Rust runtime.",
+      "version": "0.3.0",
       "author": {
         "name": "limeflash",
         "url": "https://github.com/limeflash"
       },
-      "source": "./plugins/opencode"
+      "source": "./plugins/relay"
     }
   ]
 }

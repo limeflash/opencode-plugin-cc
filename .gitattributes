@@ -1,5 +1,5 @@
 *.sh text eol=lf
-plugins/opencode/scripts/companion text eol=lf
+plugins/relay/scripts/companion text eol=lf
 *.rs text eol=lf
 *.md text eol=lf
 *.json text eol=lf

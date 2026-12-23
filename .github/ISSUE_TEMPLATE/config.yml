@@ -1,7 +1,7 @@
 blank_issues_enabled: false
 contact_links:
   - name: Security issue
-    url: https://github.com/limeflash/opencode-plugin-cc/security/advisories/new
+    url: https://github.com/limeflash/relay-cc/security/advisories/new
     about: Please report vulnerabilities privately, not in a public issue.
   - name: opencode itself
     url: https://github.com/anomalyco/opencode/issues

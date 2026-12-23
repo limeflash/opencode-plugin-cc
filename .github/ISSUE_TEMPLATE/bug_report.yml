@@ -7,7 +7,7 @@ body:
     attributes:
       label: What happened
       description: The command you ran and what you saw. Paste the output (redact anything private).
-      placeholder: "/opencode:review --base main → …"
+      placeholder: "/relay:review --base main → …"
     validations:
       required: true
   - type: textarea
@@ -20,7 +20,7 @@ body:
     id: status
     attributes:
       label: Job details
-      description: If a job was involved, the output of `/opencode:status <job-id>` (it includes the last log lines).
+      description: If a job was involved, the output of `/relay:status <job-id>` (it includes the last log lines).
       render: markdown
   - type: input
     id: plugin

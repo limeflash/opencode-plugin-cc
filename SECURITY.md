@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 Please report security problems privately through
-[GitHub security advisories](https://github.com/limeflash/opencode-plugin-cc/security/advisories/new),
+[GitHub security advisories](https://github.com/limeflash/relay-cc/security/advisories/new),
 not in a public issue. Include what you ran, what happened, and the plugin and opencode versions.
 
 You can expect an acknowledgement within a few days. Fixes ship in a patch release and are credited

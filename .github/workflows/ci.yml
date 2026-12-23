@@ -26,9 +26,9 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: plugins/opencode/companion
+          workspaces: plugins/relay/companion
       - name: fmt, clippy, test
-        working-directory: plugins/opencode/companion
+        working-directory: plugins/relay/companion
         shell: bash
         run: |
           cargo fmt --all -- --check
@@ -38,34 +38,34 @@ jobs:
       - name: launcher downloads the release binary
         shell: bash
         run: |
-          v=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' plugins/opencode/.claude-plugin/plugin.json | head -1)
+          v=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' plugins/relay/.claude-plugin/plugin.json | head -1)
           # This platform's asset, as the launcher names it. Not the tag page: a tag is pushed before
           # its release is built, and the release appears with all its assets at once.
           case "$(uname -s)" in
             Darwin) os=apple-darwin ;; Linux) os=unknown-linux-musl ;; *) os=pc-windows-msvc ;;
           esac
           case "$(uname -m)" in arm64 | aarch64) arch=aarch64 ;; *) arch=x86_64 ;; esac
-          asset="https://github.com/${{ github.repository }}/releases/download/v$v/opencode-companion-$arch-$os.tar.gz.sha256"
+          asset="https://github.com/${{ github.repository }}/releases/download/v$v/relay-companion-$arch-$os.tar.gz.sha256"
           if ! curl -fsIL -o /dev/null "$asset"; then
             echo "v$v has no release asset for $arch-$os yet; skipping the download check"; exit 0
           fi
-          unset OPENCODE_COMPANION_BIN
+          unset RELAY_COMPANION_BIN
           export CLAUDE_PLUGIN_DATA="$RUNNER_TEMP/dl"
-          sh plugins/opencode/scripts/companion help | grep -q adversarial-review
+          sh plugins/relay/scripts/companion help | grep -q adversarial-review
           ls -a "$CLAUDE_PLUGIN_DATA/bin/$v"
           # Downloaded for this platform, not quietly built from source; nothing left behind.
           test ! -e "$CLAUDE_PLUGIN_DATA/build"
           if ls -d "$CLAUDE_PLUGIN_DATA/bin/$v"/.download* >/dev/null 2>&1; then echo "download left behind" >&2; exit 1; fi
           test ! -e "$CLAUDE_PLUGIN_DATA/bin/$v/.install.lock"
           # Second run: straight from the cache.
-          sh plugins/opencode/scripts/companion help | grep -q adversarial-review
+          sh plugins/relay/scripts/companion help | grep -q adversarial-review
       - name: launcher builds from source when no release matches
         shell: bash
         run: |
           plugin="$RUNNER_TEMP/plugin"
-          cp -R plugins/opencode "$plugin"
+          cp -R plugins/relay "$plugin"
           sed -i.bak 's/"version": *"[^"]*"/"version": "0.0.0-ci"/' "$plugin/.claude-plugin/plugin.json"
-          unset OPENCODE_COMPANION_BIN
+          unset RELAY_COMPANION_BIN
           CLAUDE_PLUGIN_DATA="$RUNNER_TEMP/build" sh "$plugin/scripts/companion" help | grep -q adversarial-review
           ls "$RUNNER_TEMP/build/bin/0.0.0-ci"
 
@@ -75,11 +75,11 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          cargo build --quiet --locked --example echo_args --manifest-path plugins/opencode/companion/Cargo.toml
-          export ECHO_ARGS="$(cygpath -w "$PWD/plugins/opencode/companion/target/debug/examples/echo_args.exe")"
+          cargo build --quiet --locked --example echo_args --manifest-path plugins/relay/companion/Cargo.toml
+          export ECHO_ARGS="$(cygpath -w "$PWD/plugins/relay/companion/target/debug/examples/echo_args.exe")"
           # The newest published release, for the download check.
           export RELEASED_VERSION=$(gh release view --repo "${{ github.repository }}" --json tagName --jq '.tagName | ltrimstr("v")')
-          unset OPENCODE_COMPANION_BIN CLAUDE_PLUGIN_DATA
+          unset RELAY_COMPANION_BIN CLAUDE_PLUGIN_DATA
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .github/scripts/test-companion-ps1.ps1
           pwsh -NoProfile -File .github/scripts/test-companion-ps1.ps1
         env:
@@ -103,15 +103,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: plugins/opencode/companion
+          workspaces: plugins/relay/companion
       - run: npm i -g @openai/codex@0.180.0
       - name: write task with parallel commands, an edit and tests
         shell: bash
         env:
           PYTHONUTF8: "1"
         run: |
-          cargo build --quiet --locked --bin opencode-companion --manifest-path plugins/opencode/companion/Cargo.toml
-          exe=plugins/opencode/companion/target/debug/opencode-companion
+          cargo build --quiet --locked --bin relay-companion --manifest-path plugins/relay/companion/Cargo.toml
+          exe=plugins/relay/companion/target/debug/relay-companion
           if [ "$RUNNER_OS" = Windows ]; then exe="$exe.exe"; fi
           python3 .github/scripts/codex-sandbox-e2e.py "$exe" "${{ matrix.size }}"
 
@@ -120,27 +120,27 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: shellcheck launcher
-        run: shellcheck plugins/opencode/scripts/companion
+        run: shellcheck plugins/relay/scripts/companion
       - name: JSON manifests parse
         run: |
-          for f in .claude-plugin/marketplace.json plugins/opencode/.claude-plugin/plugin.json \
-                   plugins/opencode/hooks/hooks.json plugins/opencode/schemas/review-output.schema.json \
-                   plugins/opencode/.codex-plugin/plugin.json .agents/plugins/marketplace.json; do
+          for f in .claude-plugin/marketplace.json plugins/relay/.claude-plugin/plugin.json \
+                   plugins/relay/hooks/hooks.json plugins/relay/schemas/review-output.schema.json \
+                   plugins/relay/.codex-plugin/plugin.json .agents/plugins/marketplace.json; do
             python3 -m json.tool "$f" > /dev/null
           done
       - name: versions agree
         run: |
-          v_plugin=$(python3 -c 'import json;print(json.load(open("plugins/opencode/.claude-plugin/plugin.json"))["version"])')
+          v_plugin=$(python3 -c 'import json;print(json.load(open("plugins/relay/.claude-plugin/plugin.json"))["version"])')
           v_market=$(python3 -c 'import json;print(json.load(open(".claude-plugin/marketplace.json"))["plugins"][0]["version"])')
-          v_crate=$(sed -n 's/^version = "\(.*\)"/\1/p' plugins/opencode/companion/Cargo.toml | head -1)
-          v_codex=$(python3 -c 'import json;print(json.load(open("plugins/opencode/.codex-plugin/plugin.json"))["version"])')
+          v_crate=$(sed -n 's/^version = "\(.*\)"/\1/p' plugins/relay/companion/Cargo.toml | head -1)
+          v_codex=$(python3 -c 'import json;print(json.load(open("plugins/relay/.codex-plugin/plugin.json"))["version"])')
           echo "plugin=$v_plugin marketplace=$v_market crate=$v_crate codex=$v_codex"
           test "$v_plugin" = "$v_market" && test "$v_plugin" = "$v_crate" && test "$v_plugin" = "$v_codex"
       - name: Codex skills are well formed
         run: |
           python3 - <<'PY'
           import json, os, pathlib, re, sys
-          root = pathlib.Path("plugins/opencode")
+          root = pathlib.Path("plugins/relay")
           skills = root / json.load(open(root / ".codex-plugin/plugin.json"))["skills"]
           bad = 0
           for md in sorted(skills.glob("*/SKILL.md")):

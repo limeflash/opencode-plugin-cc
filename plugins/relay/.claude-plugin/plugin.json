@@ -1,0 +1,20 @@
+{
+  "name": "relay",
+  "version": "0.3.0",
+  "description": "Hand work from Claude Code to other coding agents: opencode (75+ providers) or OpenAI Codex. Read-only code reviews with structured findings, tasks as tracked background jobs, isolated worktrees, image generation. Rust runtime.",
+  "author": {
+    "name": "limeflash",
+    "url": "https://github.com/limeflash"
+  },
+  "homepage": "https://github.com/limeflash/relay-cc",
+  "license": "MIT",
+  "keywords": [
+    "opencode",
+    "codex",
+    "code-review",
+    "delegation",
+    "multi-model",
+    "worktree",
+    "rust"
+  ]
+}

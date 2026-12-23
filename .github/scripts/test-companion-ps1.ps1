@@ -1,7 +1,7 @@
-﻿# CI check for plugins/opencode/scripts/companion.ps1 on Windows, run under both Windows PowerShell 5.1
+﻿# CI check for plugins/relay/scripts/companion.ps1 on Windows, run under both Windows PowerShell 5.1
 # and PowerShell 7. Needs $env:ECHO_ARGS (the echo_args example binary).
 $ErrorActionPreference = 'Stop'
-$Launcher = Join-Path $PSScriptRoot '..\..\plugins\opencode\scripts\companion.ps1'
+$Launcher = Join-Path $PSScriptRoot '..\..\plugins\relay\scripts\companion.ps1'
 $failures = 0
 function Check([string]$What, $Got, $Want) {
     if ($Got -ceq $Want) { Write-Host "ok   $What" }
@@ -10,7 +10,7 @@ function Check([string]$What, $Got, $Want) {
 Write-Host "PowerShell $($PSVersionTable.PSVersion)"
 
 # 1. Arguments reach the binary exactly as given.
-$env:OPENCODE_COMPANION_BIN = $env:ECHO_ARGS
+$env:RELAY_COMPANION_BIN = $env:ECHO_ARGS
 $tricky = @('plain', 'a b', 'x"y', '"quoted"', 'C:\dir\', 'C:\dir with space\', '', '$HOME', 'back`tick', '100%', "it's", 'a\\"b', 'привет мир', 'tab	here')
 # Windows PowerShell 5.1's ConvertFrom-Json emits a JSON array as one object: unroll it.
 function Read-JsonArray($Lines) { @((($Lines | Out-String) | ConvertFrom-Json) | ForEach-Object { $_ }) }
@@ -46,12 +46,12 @@ last'
 $parsed = Read-JsonArray ($text | & $Launcher task --write --prompt-file -)
 $want = 'first' + "`n" + [char]0x27 + '@ not the end' + "`n" + [char]0x2019 + '@ nor this' + "`n" + 'last'
 Check 'smart quote prompt text' ([string](@($parsed)[-1])) ('FILE:' + $want)
-Remove-Item Env:\OPENCODE_COMPANION_BIN
+Remove-Item Env:\RELAY_COMPANION_BIN
 
 # 3. A released version is downloaded, verified and cached (plugin.json pinned to a released version).
 $plugin = Join-Path $env:RUNNER_TEMP ("plugin-ps-" + $PSVersionTable.PSVersion.Major)
 Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $plugin
-Copy-Item -Recurse (Join-Path $PSScriptRoot '..\..\plugins\opencode') $plugin
+Copy-Item -Recurse (Join-Path $PSScriptRoot '..\..\plugins\relay') $plugin
 $manifest = Join-Path $plugin '.claude-plugin\plugin.json'
 (Get-Content -Raw $manifest) -replace '"version":\s*"[^"]*"', ('"version": "' + $env:RELEASED_VERSION + '"') | Set-Content -NoNewline -Encoding Ascii $manifest
 $env:CLAUDE_PLUGIN_DATA = Join-Path $env:RUNNER_TEMP ("data-ps-" + $PSVersionTable.PSVersion.Major)
@@ -59,7 +59,7 @@ Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $env:CLAUDE_PLUGIN_DAT
 $help = (& (Join-Path $plugin 'scripts\companion.ps1') help) -join "`n"
 Check 'downloaded binary runs' ($help -match 'adversarial-review') $true
 $binDir = Join-Path $env:CLAUDE_PLUGIN_DATA "bin\$env:RELEASED_VERSION"
-Check 'cached exe' (Test-Path (Join-Path $binDir 'opencode-companion.exe')) $true
+Check 'cached exe' (Test-Path (Join-Path $binDir 'relay-companion.exe')) $true
 Check 'not built' (Test-Path (Join-Path $env:CLAUDE_PLUGIN_DATA 'build')) $false
 Check 'nothing left behind' (@(Get-ChildItem -Force $binDir | Where-Object { $_.Name -like '.*' }).Count) 0
 $help = (& (Join-Path $plugin 'scripts\companion.ps1') help) -join "`n"

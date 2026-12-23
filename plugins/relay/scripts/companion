@@ -1,0 +1,182 @@
+#!/bin/sh
+# companion — launcher for the relay-companion Rust binary.
+#
+# Finds a binary in this order and execs it with all arguments:
+#   1. $RELAY_COMPANION_BIN (developer override; $OPENCODE_COMPANION_BIN, its old name, works too)
+#   2. a cached binary for this plugin version in the data dir
+#   3. a prebuilt release asset for this platform, verified against its .sha256, then cached
+#   4. a local build with cargo (if cargo is installed), then cached
+# Works in sh/bash on macOS, Linux, WSL and Git Bash on Windows.
+set -eu
+
+err() { printf 'relay-companion: %s\n' "$*" >&2; }
+
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(dirname -- "$SCRIPT_DIR")
+REPO="limeflash/relay-cc"
+
+# Slash commands substitute ${CLAUDE_PLUGIN_ROOT} into the command text but do not always export it;
+# the binary reads prompts and the review schema from it.
+CLAUDE_PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-$ROOT}"
+export CLAUDE_PLUGIN_ROOT
+
+OVERRIDE="${RELAY_COMPANION_BIN:-${OPENCODE_COMPANION_BIN:-}}"
+if [ -n "$OVERRIDE" ]; then
+  exec "$OVERRIDE" "$@"
+fi
+
+VERSION=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+  "$ROOT/.claude-plugin/plugin.json" | head -n 1)
+[ -n "$VERSION" ] || { err "cannot read the plugin version from plugin.json"; exit 1; }
+
+EXE=""
+case "$(uname -s)" in
+  Darwin) OS=apple-darwin ;;
+  Linux) OS=unknown-linux-musl ;;
+  MINGW* | MSYS* | CYGWIN*) OS=pc-windows-msvc; EXE=".exe" ;;
+  *) OS="" ;;
+esac
+case "$(uname -m)" in
+  arm64 | aarch64) ARCH=aarch64 ;;
+  x86_64 | amd64) ARCH=x86_64 ;;
+  *) ARCH="" ;;
+esac
+# The release builds only x86_64-pc-windows-msvc; Windows on ARM runs it under x64 emulation.
+case "$OS" in pc-windows-msvc) ARCH=x86_64 ;; esac
+TARGET=""
+[ -n "$OS" ] && [ -n "$ARCH" ] && TARGET="$ARCH-$OS"
+
+DATA="${CLAUDE_PLUGIN_DATA:-${XDG_CACHE_HOME:-$HOME/.cache}/relay-companion}"
+BIN_DIR="$DATA/bin/$VERSION"
+BIN="$BIN_DIR/relay-companion$EXE"
+
+if [ -x "$BIN" ]; then
+  exec "$BIN" "$@"
+fi
+
+mkdir -p "$BIN_DIR"
+
+# One installer at a time: a second command started meanwhile waits for the first. The lock holds
+# its owner's pid. A lock whose owner is gone (killed mid-install) is taken over at once; the other
+# launcher's pid cannot be checked here, so its lock is taken over only once it is 30 minutes old.
+LOCK="$BIN_DIR/.install.lock"
+waited=0
+ownerless=0
+while ! mkdir "$LOCK" 2>/dev/null; do
+  [ -x "$BIN" ] && exec "$BIN" "$@"
+  owner=$(cat "$LOCK/pid" 2>/dev/null || true)
+  case "$owner" in
+    win:*)
+      # Held by scripts/companion.ps1: a Windows pid is not visible to kill -0 here.
+      ownerless=0
+      if [ -n "$(find "$LOCK" -maxdepth 0 -mmin +30 2>/dev/null)" ]; then
+        err "taking over an install lock left by $owner"
+        rm -rf "$LOCK"
+        continue
+      fi
+      ;;
+    *)
+      if [ -n "$owner" ]; then
+        ownerless=0
+        if ! kill -0 "$owner" 2>/dev/null; then
+          err "taking over an install lock left by process $owner"
+          rm -rf "$LOCK"
+          continue
+        fi
+      else
+        # Created but no pid yet (or its owner died right after mkdir).
+        ownerless=$((ownerless + 1))
+        if [ "$ownerless" -ge 30 ]; then
+          rm -rf "$LOCK"
+          continue
+        fi
+      fi
+      ;;
+  esac
+  if [ "$waited" -ge 1800 ]; then
+    err "another install holds $LOCK for 30 minutes; remove it if no install is running"
+    exit 1
+  fi
+  sleep 1
+  waited=$((waited + 1))
+done
+echo $$ >"$LOCK/pid"
+cleanup() {
+  # Only the installer that still owns the lock removes it.
+  if [ "$(cat "$LOCK/pid" 2>/dev/null || true)" = "$$" ]; then rm -rf "$LOCK"; fi
+  rm -rf "$BIN_DIR/.download-$$" "$BIN_DIR/.build-$$" 2>/dev/null || true
+}
+# An interrupted install stops (the shell would otherwise carry on with the next step).
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+# Another install may have finished between our first look and taking the lock.
+if [ -x "$BIN" ]; then
+  cleanup
+  trap - EXIT INT TERM
+  exec "$BIN" "$@"
+fi
+
+# Hash from stdin: with a file name, GNU sha256sum escapes a name containing backslashes and prefixes
+# the line with "\", which on Windows (C:\Users\…) made every download look tampered with.
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum <"$1" | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 <"$1" | cut -d' ' -f1
+  else return 1
+  fi
+}
+
+fetch() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 2 --connect-timeout 15 --max-time 300 -o "$2" "$1"
+  elif command -v wget >/dev/null 2>&1; then wget -q --timeout=30 --tries=2 -O "$2" "$1"
+  else return 1
+  fi
+}
+
+try_download() {
+  [ -n "$TARGET" ] || return 1
+  asset="relay-companion-$TARGET.tar.gz"
+  base="https://github.com/$REPO/releases/download/v$VERSION"
+  tmp="$BIN_DIR/.download-$$"
+  rm -rf "$tmp" && mkdir -p "$tmp"
+  fetch "$base/$asset" "$tmp/$asset" 2>/dev/null || return 1
+  fetch "$base/$asset.sha256" "$tmp/$asset.sha256" 2>/dev/null || { err "release has no checksum; refusing it"; return 1; }
+  want=$(cut -d' ' -f1 <"$tmp/$asset.sha256")
+  want=${want#\\}
+  got=$(sha256_of "$tmp/$asset") || { err "no sha256 tool to verify the download"; return 1; }
+  if [ "$want" != "$got" ]; then
+    err "checksum mismatch for $asset (want $want, got $got); refusing it"
+    return 1
+  fi
+  # No path in tar's arguments at all: GNU tar (Git Bash) mangles a Windows path with a colon (C:\…),
+  # reading it as host:path for the archive and escaping it for -C. Unpack inside the folder instead.
+  (cd "$tmp" && tar -xzf - <"$asset") || return 1
+  mv "$tmp/relay-companion$EXE" "$BIN" && chmod +x "$BIN"
+}
+
+try_build() {
+  command -v cargo >/dev/null 2>&1 || return 1
+  err "building relay-companion $VERSION from source (one time, about a minute)…"
+  cargo build --release --locked --quiet --bin relay-companion \
+    --manifest-path "$ROOT/companion/Cargo.toml" \
+    --target-dir "$DATA/build" >&2 ||
+    cargo build --release --quiet --bin relay-companion \
+      --manifest-path "$ROOT/companion/Cargo.toml" \
+      --target-dir "$DATA/build" >&2 || return 1
+  # Copy beside the target, then rename: an interrupted copy never leaves a half binary at $BIN.
+  cp "$DATA/build/release/relay-companion$EXE" "$BIN_DIR/.build-$$" &&
+    chmod +x "$BIN_DIR/.build-$$" && mv "$BIN_DIR/.build-$$" "$BIN"
+}
+
+if try_download || try_build; then
+  # exec replaces this shell, so the EXIT trap would never run: clean up first. Best effort: a file
+  # Windows still has locked must not stop a verified binary from running.
+  cleanup
+  trap - EXIT INT TERM
+  exec "$BIN" "$@"
+fi
+
+err "no relay-companion binary for ${TARGET:-this platform} (v$VERSION)."
+err "Install Rust (https://rustup.rs) so the plugin can build it, or set RELAY_COMPANION_BIN."
+exit 1
