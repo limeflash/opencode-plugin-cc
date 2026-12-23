@@ -718,7 +718,7 @@ fn run_with(
     Ok(RunOutcome {
         session_id: sink.session_id,
         answer: sink.answer,
-        error,
+        error: error.map(with_model_hint),
         tool_calls: sink.tool_calls,
         touched_files: sink.touched_files,
         tokens: sink.tokens,
@@ -728,6 +728,17 @@ fn run_with(
         stderr_tail,
         timed_out,
     })
+}
+
+/// opencode's "Model unavailable" says nothing about why: our runs use a private server
+/// (`--standalone`), which knows only the models `/opencode:models` lists.
+fn with_model_hint(error: String) -> String {
+    if !error.starts_with("Model unavailable") {
+        return error;
+    }
+    format!(
+        "{error}. Pick a model from /opencode:models, or declare this one under `provider` in opencode's config (~/.config/opencode/opencode.json)."
+    )
 }
 
 /// opencode could not be started because the executable was not found.
@@ -872,6 +883,14 @@ mod tests {
         let mut sink = EventSink::default();
         sink.feed(r#"{"type":"error","sessionID":"s","error":{"type":"provider.no-route","message":"Model unavailable: x/y"}}"#);
         assert_eq!(sink.error.as_deref(), Some("Model unavailable: x/y"));
+    }
+
+    #[test]
+    fn unavailable_model_gets_a_hint() {
+        let hinted = with_model_hint("Model unavailable: x/y".into());
+        assert!(hinted.starts_with("Model unavailable: x/y. "), "{hinted}");
+        assert!(hinted.contains("/opencode:models"), "{hinted}");
+        assert_eq!(with_model_hint("boom".into()), "boom");
     }
 
     #[test]

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- A "Model unavailable" error now says what to do: pick a model from `/opencode:models`, or declare it in opencode's config.
+
 ## 0.2.5 — 2026-12-21
 
 ### Added
