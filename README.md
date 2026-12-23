@@ -1,41 +1,46 @@
 <div align="center">
 
-# relay
+<p><img src="assets/cover.webp" width="100%" alt="relay: hand work from Claude Code to other coding agents"></p>
 
-**Hand work from Claude Code to other coding agents, and get a second opinion from any model.**
+[![CI](https://img.shields.io/github/actions/workflow/status/limeflash/relay-cc/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/limeflash/relay-cc/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/limeflash/relay-cc?style=flat-square&color=D96433)](https://github.com/limeflash/relay-cc/releases)
+![Platforms](https://img.shields.io/badge/macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-1F5C5E?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/license-MIT-1F5C5E?style=flat-square)](LICENSE)
 
-Ask [opencode](https://opencode.ai) or [OpenAI Codex](https://github.com/openai/codex) a question, have
-it review your diff, or hand it a whole task. It can run read-only, in place, or in an isolated git
-worktree. opencode brings any of its 75+ providers; Codex uses your ChatGPT sign-in.
-
-<sub>Formerly `opencode-plugin-cc`. [Moving from it](#moving-from-opencode-plugin-cc).</sub>
-
-[![CI](https://github.com/limeflash/relay-cc/actions/workflows/ci.yml/badge.svg)](https://github.com/limeflash/relay-cc/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/limeflash/relay-cc?include_prereleases&sort=semver)](https://github.com/limeflash/relay-cc/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](plugins/relay/companion/Cargo.toml)
-![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
-
-[Quick start](#quick-start) · [Commands](#commands) · [How it works](#how-it-works) ·
-[Security](#security-model) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
+**[Quick start](#quick-start)** · **[Commands](#commands)** · **[Codex](#codex-as-a-second-engine)** ·
+**[How it works](#how-it-works)** · **[Security](#security-model)** · **[Troubleshooting](#troubleshooting)**
 
 </div>
 
----
+Stay in Claude Code and give a question, a review or a whole task to another agent. The work runs as a
+tracked job, in the background if you like, and the answer comes back into your session.
+
+```
+/relay:review                                          a second opinion on your diff
+/relay:codex fix the failing test in parser_test.go    a task for Codex
+/relay:opencode --worktree try the new parser          a task on its own branch
+/relay:image --out logo.png a flat green lime          a picture from ChatGPT
+```
+
+| Engine | Models | Sign-in |
+|---|---|---|
+| [**opencode**](https://opencode.ai) | any of its 75+ providers, local models too | your provider accounts |
+| [**OpenAI Codex**](https://github.com/openai/codex) | GPT, image generation | your ChatGPT account |
+
+One of them is enough.
+
+<sub>Formerly `opencode-plugin-cc`. [How to move](#moving-from-opencode-plugin-cc).</sub>
 
 ## Why
 
-- **Any model.** You can pick a different provider and model on every call. Aliases (`fast`, `glm`, …)
-  and fuzzy names (`pickle`) mean you never type a full model id twice.
-- **Reviews you can act on.** Each finding has a severity, `file:line`, confidence and a concrete
-  recommendation. The output is validated against a schema, not free text.
-- **Safe by construction.** Read-only runs get a tool allowlist that a hostile project config cannot
-  widen. Every prompt has secrets redacted before it is sent. Write tasks can run in a separate worktree.
-- **Built for long jobs.** Jobs run in the background with `/relay:status`, `/relay:result` and
-  `/relay:cancel`. Status shows tokens and cost per job. A run that stalls on a provider error stops
-  with the reason instead of hanging.
-- **One native binary.** A small Rust companion with no Node runtime. It is downloaded and verified
-  automatically.
+| You get | Because |
+|---|---|
+| **Any model** | Pick a provider and model on every call. Aliases (`fast`, `glm`) and fuzzy names (`pickle`) save you from typing full model ids. |
+| **Reviews you can act on** | Each finding has a severity, `file:line`, confidence and a recommendation, checked against a schema. |
+| **Safe by construction** | Read-only runs cannot be widened by a hostile project config. Secrets are redacted from every prompt. Write tasks can run in a separate worktree. |
+| **Built for long jobs** | Status with tokens and cost, results, cancelling, resuming. A run that stalls stops and says why. |
+| **Works on Windows** | Codex's sandbox is prepared first and gets its own temp folder, so parallel commands keep their write access. |
+| **One native binary** | A small Rust companion, no Node runtime. Downloaded and verified automatically. |
 
 ## Quick start
 
@@ -82,29 +87,6 @@ That's it. Try it:
 
 > [!TIP]
 > Only want Codex? Skip opencode: see [Codex as a second engine](#codex-as-a-second-engine).
-
-## Moving from opencode-plugin-cc
-
-The plugin was renamed in 0.3.0. Install it once under the new name and remove the old one:
-
-```
-/plugin marketplace add limeflash/relay-cc
-/plugin install relay@limeflash
-/plugin uninstall opencode@limeflash-opencode
-/plugin marketplace remove limeflash-opencode
-/reload-plugins
-```
-
-Run `/relay:setup` before you uninstall the old one: that is when your default model, gate model and
-aliases are copied over. The stop-time review gate is set per repository; turn it on again where you
-use it. Old jobs are not carried over.
-
-| Before | Now |
-|---|---|
-| `/opencode:rescue` | `/relay:opencode` |
-| any other `/opencode:<name>` | `/relay:<name>` |
-| `OPENCODE_COMPANION_BIN`, `OPENCODE_COMPANION_PROGRESS` | `RELAY_COMPANION_…` (the old names still work) |
-| worktree branch `opencode/<job-id>` | `relay/<job-id>` |
 
 ## Install in Codex
 
@@ -227,12 +209,14 @@ flowchart LR
     C -->|"redacted prompt<br/>permission profile"| O["opencode run<br/>--format json"]
     O -->|JSONL events| C
     O -.->|error log| C
+    C -->|"redacted prompt<br/>sandbox mode"| X["codex exec<br/>--json"]
+    X -->|JSONL events| C
     C -->|"answer · findings · job state"| CC
     C --- S[("plugin data<br/>config · jobs · worktrees")]
 ```
 
-The companion turns each command into an `opencode run` with a permission profile and a secret-redacted
-prompt. It then reads opencode's event stream to track progress, tokens and cost, and takes the final
+The companion turns each command into an `opencode run` with a permission profile, or a `codex exec` in
+its sandbox, with a secret-redacted prompt. It then reads the event stream to track progress, tokens and cost, and takes the final
 answer from it. Jobs are stored per repository and written under a lock, so hooks, background workers
 and commands can run at the same time.
 
@@ -303,6 +287,7 @@ design. The table shows what it adds.
 |---|:---:|:---:|
 | Reviews, adversarial reviews, delegated tasks, background jobs | ✅ | ✅ |
 | Stop-time review gate | ✅ | ✅ |
+| Move a Claude session into Codex (`transfer`) | ✅ | ✅ |
 | Any provider and model, aliases, fuzzy names | — | ✅ |
 | Write tasks in an isolated worktree (with uncommitted work) | — | ✅ |
 | Secret redaction of everything sent | — | ✅ |
@@ -310,7 +295,6 @@ design. The table shows what it adds.
 | Provider stall detection | — | ✅ |
 | Codex on Windows without the shared `TEMP`, hung-command detection | — | ✅ |
 | Image generation through ChatGPT | — | ✅ |
-| Move a Claude session into Codex (`transfer`) | ✅ | — |
 | Dead workers marked failed instead of "running" forever | — | ✅ |
 | Runtime | Node | single Rust binary |
 
@@ -391,6 +375,29 @@ progress only to a terminal, so it does not fill Claude's context. To see it any
 `RELAY_COMPANION_PROGRESS=1`.
 
 </details>
+
+## Moving from opencode-plugin-cc
+
+The plugin was renamed in 0.3.0. Install it once under the new name and remove the old one:
+
+```
+/plugin marketplace add limeflash/relay-cc
+/plugin install relay@limeflash
+/plugin uninstall opencode@limeflash-opencode
+/plugin marketplace remove limeflash-opencode
+/reload-plugins
+```
+
+Run `/relay:setup` before you uninstall the old one: that is when your default model, gate model and
+aliases are copied over. The stop-time review gate is set per repository; turn it on again where you
+use it. Old jobs are not carried over.
+
+| Before | Now |
+|---|---|
+| `/opencode:rescue` | `/relay:opencode` |
+| any other `/opencode:<name>` | `/relay:<name>` |
+| `OPENCODE_COMPANION_BIN`, `OPENCODE_COMPANION_PROGRESS` | `RELAY_COMPANION_…` (the old names still work) |
+| worktree branch `opencode/<job-id>` | `relay/<job-id>` |
 
 ## Development
 
