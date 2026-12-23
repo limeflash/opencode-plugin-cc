@@ -37,7 +37,7 @@ fn main() {
     event(json!({"type": "turn.started"}));
     match mode.as_str() {
         "hang" => {
-            let child = std::process::Command::new(std::env::current_exe().expect("exe"))
+            let mut child = std::process::Command::new(std::env::current_exe().expect("exe"))
                 .arg("sleep")
                 .spawn()
                 .expect("child");
@@ -50,7 +50,7 @@ fn main() {
                 json!({"type": "item.started", "item": {"id": "i0", "type": "command_execution",
                 "command": "go test ./...", "aggregated_output": "", "exit_code": null, "status": "in_progress"}}),
             );
-            std::thread::sleep(Duration::from_secs(60));
+            let _ = child.wait();
         }
         "fail" => {
             event(
