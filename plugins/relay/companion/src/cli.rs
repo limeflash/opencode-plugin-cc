@@ -34,6 +34,7 @@ const SUBCOMMANDS: &[&str] = &[
     "status",
     "result",
     "cancel",
+    "transfer",
     "models",
     "hook",
 ];
@@ -44,13 +45,14 @@ fn usage_for(sub: &str) -> &'static str {
         "ask" => "ask [--engine opencode|codex] [--model M] [--effort E] [--file PATH]... [--no-redact] [--json] [--cwd DIR] <prompt>",
         "review" => "review [--engine opencode|codex] [--base REF] [--scope auto|working-tree|branch] [--model M] [--effort E] [--background] [--fail-on-findings] [--no-redact] [--json] [--cwd DIR]",
         "adversarial-review" => "adversarial-review [--engine opencode|codex] [--base REF] [--scope auto|working-tree|branch] [--model M] [--effort E] [--background] [--fail-on-findings] [--no-redact] [--json] [--cwd DIR] [focus text...]",
-        "task" => "task [--engine opencode|codex] [--write] [--worktree] [--resume-last|--resume|--session ID|--fresh] [--fork] [--model M] [--effort E] [--agent A] [--env NAME=VALUE]... [--command-timeout SECS] [--background] [--prompt-file F|-] [--no-redact] [--json] [--cwd DIR] [prompt...]",
+        "task" => "task [--engine opencode|codex] [--write] [--worktree] [--resume-last|--resume|--session ID|--fresh] [--fork] [--model M] [--effort E] [--agent A] [--env NAME=VALUE]... [--command-timeout SECS] [--add-dir DIR]... [--no-mcp] [--background] [--prompt-file F|-] [--no-redact] [--json] [--cwd DIR] [prompt...]",
         "task-worker" => "task-worker --job-id ID [--cwd DIR]",
         "task-resume-candidate" => "task-resume-candidate [--engine opencode|codex] [--cwd DIR]",
         "image" => "image [--out FILE] [--force] [--image FILE]... [--model M] [--effort E] [--background] [--no-redact] [--json] [--cwd DIR] <what to draw>",
         "status" => "status [job-id] [--all] [--wait] [--timeout-ms N] [--json] [--cwd DIR]",
         "result" => "result [job-id] [--json] [--cwd DIR]",
         "cancel" => "cancel [job-id] [--json] [--cwd DIR]",
+        "transfer" => "transfer [--source CLAUDE-JSONL] [--json] [--cwd DIR]",
         "models" => "models [filter] [--json] [--cwd DIR]",
         "hook" => "hook session-start|session-end|stop",
         _ => "",
@@ -102,7 +104,7 @@ fn spec_for(sub: &str) -> Spec {
                 "prompt-file",
                 "command-timeout",
             ],
-            multi: &["env"],
+            multi: &["env", "add-dir"],
             flags: &[
                 "json",
                 "write",
@@ -114,6 +116,7 @@ fn spec_for(sub: &str) -> Spec {
                 "background",
                 "wait",
                 "no-redact",
+                "no-mcp",
             ],
             short: &[('C', "cwd"), ('m', "model")],
             free_text_after_first_positional: true,
@@ -134,6 +137,13 @@ fn spec_for(sub: &str) -> Spec {
         },
         "task-worker" => Spec {
             values: &["cwd", "job-id"],
+            multi: &[],
+            flags: &["json"],
+            short: &[('C', "cwd")],
+            free_text_after_first_positional: false,
+        },
+        "transfer" => Spec {
+            values: &["cwd", "source"],
             multi: &[],
             flags: &["json"],
             short: &[('C', "cwd")],
@@ -214,6 +224,7 @@ pub fn run(argv: Vec<OsString>) -> i32 {
         "status" => cmd_status(rest),
         "result" => cmd_result(rest),
         "cancel" => cmd_cancel(rest),
+        "transfer" => cmd_transfer(rest),
         "models" => cmd_models(rest),
         "setup" => cmd_setup(rest),
         "hook" => match rest.first() {
@@ -642,6 +653,8 @@ fn run_engine(
             .command_timeout
             .or(prefs.command_timeout)
             .map_or(codex::COMMAND_TIMEOUT, Duration::from_secs),
+        add_dirs: req.add_dirs.clone(),
+        no_mcp: req.no_mcp,
         images: images.to_vec(),
         state_dir: t.store.dir.clone(),
     };
@@ -1084,8 +1097,17 @@ fn cmd_task(rest: &[OsString]) -> Result<i32> {
     if engine == Engine::Codex && p.value("agent").is_some() {
         return usage("--agent is for opencode only");
     }
-    if engine == Engine::Opencode && (!env.is_empty() || command_timeout.is_some()) {
-        return usage("--env and --command-timeout need --engine codex");
+    let no_mcp = p.flag("no-mcp");
+    let mut add_dirs = Vec::new();
+    for dir in p.all("add-dir") {
+        add_dirs.push(codex::check_add_dir(&c.cwd.join(dir)).map_err(UsageError)?);
+    }
+    let codex_only = !env.is_empty() || command_timeout.is_some() || no_mcp || !add_dirs.is_empty();
+    if engine == Engine::Opencode && codex_only {
+        return usage("--env, --command-timeout, --add-dir and --no-mcp need --engine codex");
+    }
+    if !write && !add_dirs.is_empty() {
+        return usage("--add-dir requires --write");
     }
     if p.flag("fork") && !resume && p.value("session").is_none() {
         return usage("--fork needs --resume-last, --resume or --session");
@@ -1138,6 +1160,8 @@ fn cmd_task(rest: &[OsString]) -> Result<i32> {
         engine,
         env,
         command_timeout,
+        add_dirs,
+        no_mcp,
         cwd: c.cwd.clone(),
         prompt: prompt.clone(),
         model: p.value("model").map(str::to_owned),
@@ -1757,6 +1781,45 @@ fn cmd_cancel(rest: &[OsString]) -> Result<i32> {
         print_json(&job_json(&cancelled));
     } else {
         print!("{}", render::cancelled(&cancelled));
+    }
+    Ok(exit::OK)
+}
+
+// ---------------------------------------------------------------------------------------------
+// transfer
+
+/// This Claude Code session as a Codex thread the user can go on with. No job: it takes a second and
+/// asks no model.
+fn cmd_transfer(rest: &[OsString]) -> Result<i32> {
+    let p = args::parse(rest, &spec_for("transfer"))?;
+    let c = ctx(&p)?;
+    if !p.positionals.is_empty() {
+        return usage("transfer takes no text; name another session with --source");
+    }
+    let source = match p.value("source") {
+        Some(file) => c.cwd.join(file),
+        None => std::env::var(crate::SESSION_ID_ENV)
+            .ok()
+            .and_then(|id| codex::claude_transcript(&id))
+            .ok_or_else(|| {
+                anyhow!("Could not find this Claude session's file. Name it with --source ~/.claude/projects/<project>/<session>.jsonl")
+            })?,
+    };
+    let thread = codex::import_claude_session(&source, &c.cwd)?;
+    // Codex reads the file itself, so nothing can be redacted on the way.
+    let secrets = std::fs::read(&source)
+        .map(|text| secrets::redact(&String::from_utf8_lossy(&text)).total())
+        .unwrap_or_default();
+    if c.json {
+        print_json(&json!({"thread": thread, "source": source, "secrets": secrets}));
+        return Ok(exit::OK);
+    }
+    println!("This Claude session is now Codex thread {thread}.\nContinue it with: codex resume {thread}");
+    if secrets > 0 {
+        println!(
+            "\nWarning: the session has {secrets} place(s) that look like keys or passwords. They were copied as \
+             they are, and go to OpenAI when you continue the thread."
+        );
     }
     Ok(exit::OK)
 }

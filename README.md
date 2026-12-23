@@ -128,6 +128,7 @@ In Codex the commands are skills: `$opencode-review`, `$opencode-rescue`, `$open
 | **`/relay:status`** `[id]` | Running and recent jobs: phase, elapsed time, model, tokens, cost. |
 | **`/relay:result`** `[id]` | The stored output of a finished job. |
 | **`/relay:cancel`** `[id]` | Stops a background job and its whole process tree. |
+| **`/relay:transfer`** | Copies this Claude session into a Codex thread, to go on with `codex resume`. Warns if it contains keys: Codex reads the file as it is. |
 | **`/relay:models`** `[filter]` | Models opencode can use, plus your aliases and default. |
 | **`/relay:setup`** | Health check, default model, aliases, stop-time review gate. |
 
@@ -196,6 +197,11 @@ Jobs, status, results, cancelling, `--resume`, `--fork` and `--worktree` work th
 - **Hung commands.** When a command gives no result for 10 minutes and nothing else happens, the run is
   stopped with the reason. Change the limit with `--command-timeout <seconds>` or
   `/relay:setup --codex-command-timeout <seconds>`. Only the run's own processes are stopped.
+- **Another folder.** A write task may change only its workspace. `--add-dir <folder>` opens one more
+  for that run (repeat it for several). A folder that contains `TEMP`, Codex's own settings or the
+  plugin's data is refused. Changes made there are not in the list of changed files.
+- **MCP servers.** Codex starts the ones from its own settings, and they work outside the sandbox.
+  `--no-mcp` runs a task without them and without ChatGPT connectors.
 - **Go and other tools.** The sandbox has no network. `GOPROXY=off` is the default, so a missing
   toolchain or module is an error at once instead of a wait; everything already downloaded works. Set
   your own with `--env NAME=VALUE` or, for every run, `/relay:setup --codex-env NAME=VALUE`. Do not

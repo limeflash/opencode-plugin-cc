@@ -1,6 +1,6 @@
 ---
 description: Delegate a task, a diagnosis or follow-up work to the Codex CLI as a tracked job
-argument-hint: "[--background|--wait] [--resume|--fresh] [--fork] [--read-only] [--worktree] [--effort <low|medium|high>] [--model <model>] [--env NAME=VALUE] [--command-timeout <seconds>] [what Codex should do]"
+argument-hint: "[--background|--wait] [--resume|--fresh] [--fork] [--read-only] [--worktree] [--effort <low|medium|high>] [--model <model>] [--env NAME=VALUE] [--command-timeout <seconds>] [--cwd <dir>] [--add-dir <dir>] [--no-mcp] [what Codex should do]"
 allowed-tools: Bash(sh:*), PowerShell(& *companion.ps1*), AskUserQuestion, Agent
 ---
 

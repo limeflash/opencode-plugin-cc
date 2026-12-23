@@ -975,9 +975,11 @@ mod tests {
         assert!(run(&slow, &mut |_| {}).expect("timeout run").timed_out);
         assert!(started.elapsed() < Duration::from_secs(5));
         // A provider that keeps failing: one step of progress, then only error-log lines.
+        // The pause between them: stdout and stderr are read apart, and an error that overtakes the
+        // step is reported again after it.
         std::fs::write(
             &bin,
-            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"step_start\",\"sessionID\":\"ses_x\",\"part\":{}}'\n\
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"step_start\",\"sessionID\":\"ses_x\",\"part\":{}}'\nsleep 0.5\n\
              while :; do echo 'timestamp=t level=ERROR message=\"stream error\" error.error=\"AI_APICallError: Free usage limit reached.\"' >&2; sleep 0.05; done\n",
         )
         .expect("script");

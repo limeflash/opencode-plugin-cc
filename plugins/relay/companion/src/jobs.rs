@@ -95,6 +95,9 @@ pub struct TaskRequest {
     pub env: BTreeMap<String, String>,
     /// Seconds a command may give no result (`--command-timeout`).
     pub command_timeout: Option<u64>,
+    /// Further folders a write task may change (`--add-dir`).
+    pub add_dirs: Vec<PathBuf>,
+    pub no_mcp: bool,
     /// Image jobs: pictures to work from, and where the result goes.
     pub images: Vec<PathBuf>,
     pub out: Option<PathBuf>,

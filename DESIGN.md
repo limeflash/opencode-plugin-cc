@@ -342,7 +342,16 @@ Verified with codex-cli 0.180.0 (Windows on CI, `windows.sandbox = "unelevated"`
   Cyrillic output turns into `?`. So Codex is started by `relay-companion codex-host <codex> …`, which
   sets its own hidden console to UTF-8 first (`chcp 65001`).
 - `exec resume` and `exec fork` have no `--sandbox`; `-c sandbox_mode="…"` does the same.
+- `--add-dir` exists on `exec` only; `-c sandbox_workspace_write.writable_roots=[…]` works on all three.
+  `codex sandbox -P :workspace` ignores that setting, so with extra folders the preparing command runs
+  under `sandbox_mode="workspace-write"` instead.
+- There is no switch for all MCP servers. `mcp_servers={}` is merged and changes nothing, and
+  `enabled=false` alone stops Codex from starting when a plugin brings the server. `--no-mcp` lists the
+  servers and gives each a dummy transport with `enabled=false`; if listing fails, the run does not start.
 - `turn.completed` counts the whole thread, so a resumed run's total includes the earlier ones.
+- `transfer` is the one use of `codex app-server`: only its `externalAgentConfig/import` can import a
+  Claude session. The report names the new thread; for a session that has not changed since the last
+  import it is empty, and the id is in `$CODEX_HOME/external_agent_session_imports.json`.
 - An image is stored as `$CODEX_HOME/generated_images/<thread id>/*.png`.
 
 `.github/scripts/codex-sandbox-e2e.py` checks the sandbox part with the real CLI and a mock model.

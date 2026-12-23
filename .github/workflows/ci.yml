@@ -107,6 +107,12 @@ jobs:
         with:
           workspaces: plugins/relay/companion
       - run: npm i -g @openai/codex@0.180.0
+      # The macOS image keeps Go in its tool cache only; on Windows it is on PATH already.
+      - if: runner.os == 'macOS'
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.26"
+          cache: false
       - name: write task with parallel commands, an edit and tests
         shell: bash
         env:

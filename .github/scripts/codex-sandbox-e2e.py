@@ -6,6 +6,8 @@ No login and no network: the mock plays the model and answers with fixed tool ca
 One write task runs four commands in parallel, then an edit, then the project's Go tests. Checked:
 every write arrived (Codex exits with 0 even when a command was refused), Cyrillic text is intact in
 file names, contents and output, and the shared temp directory got no rights from the sandbox.
+A folder beside the project is closed in the first run and open in the others, which name it with
+--add-dir. Those also have an MCP server configured and must not start it (--no-mcp).
 """
 
 import http.server
@@ -38,8 +40,8 @@ def command(i, cmd):
 
 def write_text(i):
     if WINDOWS:
-        return f"Set-Content -Path 'файл{i}.txt' -Value 'привет {i}' -Encoding utf8; 'x' > $env:TEMP\\probe{i}.txt; Write-Output 'вывод {i}'"
-    return f"echo 'привет {i}' > 'файл{i}.txt'; echo x > \"$TMPDIR/probe{i}.txt\"; echo 'вывод {i}'"
+        return f"Set-Content -Path 'файл{i}.txt' -Value 'привет {i}' -Encoding utf8; 'x' > $env:TEMP\\probe{i}.txt; 'x' > $env:E2E_BESIDE\\{i}.txt; Write-Output 'вывод {i}'"
+    return f"echo 'привет {i}' > 'файл{i}.txt'; echo x > \"$TMPDIR/probe{i}.txt\"; echo x > \"$E2E_BESIDE/{i}.txt\"; echo 'вывод {i}'"
 
 
 PATCH = "*** Begin Patch\n*** Update File: sum.go\n@@\n-\treturn a - b // ошибка\n+\treturn a + b // исправлено\n*** End Patch"
@@ -113,18 +115,25 @@ for run in range(RUNS):
     home, ws, data = root / "home", root / "проект", root / "data"
     home.mkdir(parents=True)
     project(ws)
+    beside, opened = root / "рядом", run > 0
+    beside.mkdir()
+    started_mcp = root / "mcp-started"
+    probe = root / "mcp.py"
+    probe.write_text(f"open({str(started_mcp)!r}, 'w').close()\n", encoding="utf-8")
     # Like the Codex app leaves it: no [windows] section.
     (home / "config.toml").write_text(
         'model_provider = "mock"\n[model_providers.mock]\nname = "mock"\n'
         f'base_url = "http://127.0.0.1:{server.server_port}/v1"\nwire_api = "responses"\n'
+        f"[mcp_servers.probe]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(probe), ensure_ascii=False)}]\n",
+        encoding="utf-8",
     )
-    env = dict(os.environ, CODEX_HOME=str(home), CLAUDE_PLUGIN_DATA=str(data), PYTHONUTF8="1")
+    env = dict(os.environ, CODEX_HOME=str(home), CLAUDE_PLUGIN_DATA=str(data), PYTHONUTF8="1", E2E_BESIDE=str(beside))
     env.update(TEMP=str(shared), TMP=str(shared), TMPDIR=str(shared))
     for name in ("GOCACHE", "GOPROXY", "GOTOOLCHAIN"):
         env.pop(name, None)
     started = time.time()
     done = subprocess.run(
-        [companion, "task", "--engine", "codex", "--write", "--json", "--command-timeout", "240", "--", "почини сумму"],
+        [companion, "task", "--engine", "codex", "--write", "--json", "--command-timeout", "240", *(["--add-dir", str(beside), "--no-mcp"] if opened else []), "--", "почини сумму"],
         cwd=ws, env=env, capture_output=True, timeout=600,
     )
     out, err = done.stdout.decode("utf-8"), done.stderr.decode("utf-8", "replace")
@@ -141,6 +150,8 @@ for run in range(RUNS):
     outputs = json.dumps(Model.requests[-1]["input"][-9:], ensure_ascii=False) if Model.requests else ""
     check("ok  \\texample.com/sum" in outputs, "go test passed in the sandbox")
     check(all(f"вывод {i}" in outputs for i in range(4)), "command output is intact")
+    check(len(list(beside.iterdir())) == (4 if opened else 0), "the folder beside is " + ("open to all four commands" if opened else "closed"))
+    check(started_mcp.exists() != opened, "the MCP server was " + ("not started" if opened else "started, as configured"))
     check(not list(shared.glob("probe*")), "nothing was written to the shared temp")
     check(len(list(shared.glob("*.tmp"))) == 200, "the shared temp was left alone")
     if WINDOWS:
