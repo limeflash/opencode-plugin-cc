@@ -1374,11 +1374,27 @@ mod tests {
         assert!(!is_sol("gpt-6.1-terra") && !is_sol("solar-1"));
     }
 
+    /// Open until a run finds nobody else there, which `done` tells. A process that another test is
+    /// starting right now holds a copy of our lock file until its exec, so the directory can look
+    /// used for a moment and cleaning is put off to a later run. It is never done early.
+    fn open_when_idle(state: &Path, done: impl Fn() -> bool) -> TempRoot {
+        for _ in 0..1000 {
+            let root = TempRoot::open(state).expect("open");
+            if done() {
+                return root;
+            }
+            drop(root);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the idle directory was never cleaned");
+    }
+
     #[test]
     fn temp_is_kept_while_used_and_emptied_when_idle() {
         let state = tempfile::tempdir().expect("tempdir");
         let first = TempRoot::open(state.path()).expect("first");
         assert_ne!(first.path, std::env::temp_dir());
+        let entries = |dir: &Path| std::fs::read_dir(dir).expect("dir").count();
         let file = first.path.join("in-use");
         std::fs::create_dir(first.path.join("sub")).expect("mkdir");
         std::fs::write(&file, "x").expect("write");
@@ -1388,19 +1404,17 @@ mod tests {
         drop(first);
         drop(TempRoot::open(state.path()).expect("third"));
         assert!(file.exists(), "the second run still holds it");
+        let path = second.path.clone();
         drop(second);
-        let last = TempRoot::open(state.path()).expect("last");
-        assert_eq!(std::fs::read_dir(&last.path).expect("dir").count(), 0);
-        let path = last.path.clone();
+        drop(open_when_idle(state.path(), || entries(&path) == 0));
         std::fs::write(&file, "x").expect("write");
-        drop(last);
         // A codex that outlived its companion: no lock any more, but the process is there.
         let marker = state.path().join("codex-runs");
         std::fs::write(marker.join(std::process::id().to_string()), "").expect("write");
         std::fs::write(marker.join("0"), "").expect("write");
-        drop(TempRoot::open(state.path()).expect("orphan"));
+        // The file of the dead process goes, which shows that this run did look.
+        drop(open_when_idle(state.path(), || entries(&marker) == 1));
         assert!(file.exists(), "cleaned under a codex without a companion");
-        assert_eq!(std::fs::read_dir(&marker).expect("dir").count(), 1);
         let _ = std::fs::remove_dir_all(path);
     }
 
