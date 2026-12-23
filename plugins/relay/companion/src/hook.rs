@@ -29,7 +29,7 @@ fn read_input() -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-fn shell_quote(v: &str) -> String {
+pub(crate) fn shell_quote(v: &str) -> String {
     format!("'{}'", v.replace('\'', "'\"'\"'"))
 }
 

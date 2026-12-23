@@ -54,7 +54,7 @@ impl Engine {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Queued,
@@ -262,7 +262,7 @@ impl Job {
 /// Jobs newest first. Any active job whose pid is gone (or that has no pid and is older than 60 s
 /// while queued) is finalised as failed: "worker exited unexpectedly" (persisted, race-free).
 pub fn list(store: &Store) -> Vec<Job> {
-    sweep_dead(store, crate::process::is_alive);
+    sweep_dead(store, crate::process::may_be_ours);
     let mut jobs = store.load().jobs;
     // Newest started first: a job swept or cancelled late must not jump above newer ones.
     jobs.sort_by(|a, b| {
@@ -347,10 +347,7 @@ pub fn spawn_worker(store: &Store, job: &mut Job) -> anyhow::Result<()> {
     };
     job.pid = Some(pid);
     if let Some(current) = store.update_job(&job.id, |j| {
-        // The worker sets its own pid when it starts; only fill it in if it has not yet.
-        if j.pid.is_none() {
-            j.pid = Some(pid);
-        }
+        record_pid(j, pid);
     })? {
         *job = current;
     }
@@ -374,15 +371,7 @@ pub fn cancel(store: &Store, job: &Job) -> anyhow::Result<Job> {
     }
     // Mark first: a worker that is finishing right now then cannot overwrite the cancellation. The
     // check is repeated under the lock: `job` may be a snapshot from before the worker completed.
-    let mark = |j: &mut Job| {
-        if j.status.is_active() {
-            j.status = Status::Cancelled;
-            j.phase = Some("cancelled".into());
-            j.error = Some("Cancelled by user.".into());
-            j.completed_at = Some(crate::now_rfc3339());
-        }
-    };
-    let marked = store.update_job(&job.id, mark)?;
+    let marked = store.update_job(&job.id, mark_cancelled)?;
     if let Some(current) = &marked {
         if current.status != Status::Cancelled {
             return Err(not_running(current.status));
@@ -393,10 +382,14 @@ pub fn cancel(store: &Store, job: &Job) -> anyhow::Result<Job> {
         Some(pid) if crate::process::looks_like_ours(pid) => {
             crate::process::kill_tree(pid, std::time::Duration::from_secs(3));
         }
-        Some(pid) => store.log(
-            &job.id,
-            &format!("Process {pid} is gone or no longer ours; nothing to kill."),
-        ),
+        Some(pid) => {
+            store.log(
+                &job.id,
+                &format!("Process {pid} is gone or no longer ours."),
+            );
+            // The worker died a moment ago; what it started may still be running.
+            crate::process::kill_orphaned_group(pid);
+        }
         None => {}
     }
     store.log(&job.id, "Cancelled by user.");
@@ -407,7 +400,7 @@ pub fn cancel(store: &Store, job: &Job) -> anyhow::Result<Job> {
         None => store
             .update(|state| {
                 state.jobs.iter_mut().find(|j| j.id == job.id).map(|j| {
-                    mark(j);
+                    mark_cancelled(j);
                     j.clone()
                 })
             })?
@@ -443,13 +436,65 @@ fn base36(mut n: u64) -> String {
     }
     chars.into_iter().rev().collect()
 }
-/// An active job whose worker is gone: its pid is dead, or it has no pid and stayed queued > 60 s.
-fn is_stale(job: &Job, is_alive: &impl Fn(u32) -> bool) -> bool {
+// The decisions below are also what `crate::verify` explores: keep them free of I/O.
+
+/// The launcher's note of the worker it started. The worker sets its own pid when it starts; this only
+/// fills it in if it has not yet.
+pub(crate) fn record_pid(job: &mut Job, pid: u32) {
+    if job.pid.is_none() {
+        job.pid = Some(pid);
+    }
+}
+
+/// A worker takes a job over, and only from `queued`: a second worker for the same job (a duplicate
+/// spawn, a manual rerun) must not run it again or take over its record.
+pub(crate) fn claim(job: &mut Job, pid: u32) {
+    if job.status == Status::Queued {
+        job.status = Status::Running;
+        job.pid = Some(pid);
+        job.started_at = Some(crate::now_rfc3339());
+    }
+}
+
+pub(crate) fn is_claimed_by(job: &Job, pid: u32) -> bool {
+    job.status == Status::Running && job.pid == Some(pid)
+}
+
+/// Only an active job can be cancelled; a finished one keeps its result.
+pub(crate) fn mark_cancelled(job: &mut Job) {
+    if job.status.is_active() {
+        job.status = Status::Cancelled;
+        job.phase = Some("cancelled".into());
+        job.error = Some("Cancelled by user.".into());
+        job.completed_at = Some(crate::now_rfc3339());
+    }
+}
+
+/// A cancelled job stays cancelled, whatever a writer that did not know it yet made of it.
+pub(crate) fn keep_cancelled(before: &Job, job: &mut Job) {
+    if before.status == Status::Cancelled && job.status != Status::Cancelled {
+        job.status = Status::Cancelled;
+        job.error.clone_from(&before.error);
+        job.completed_at.clone_from(&before.completed_at);
+    }
+}
+
+/// An active job whose worker is gone: its pid is dead or belongs to another program by now, or it has
+/// no pid and stayed queued > 60 s.
+fn is_stale(job: &Job, is_running: &impl Fn(u32) -> bool) -> bool {
+    is_stale_at(job, is_running, time::OffsetDateTime::now_utc())
+}
+
+pub(crate) fn is_stale_at(
+    job: &Job,
+    is_running: &impl Fn(u32) -> bool,
+    now: time::OffsetDateTime,
+) -> bool {
     if !job.status.is_active() {
         return false;
     }
     match job.pid {
-        Some(pid) => !is_alive(pid),
+        Some(pid) => !is_running(pid),
         None => {
             job.status == Status::Queued
                 && time::OffsetDateTime::parse(
@@ -457,12 +502,12 @@ fn is_stale(job: &Job, is_alive: &impl Fn(u32) -> bool) -> bool {
                     &time::format_description::well_known::Rfc3339,
                 )
                 .ok()
-                .is_some_and(|t| time::OffsetDateTime::now_utc() - t > time::Duration::seconds(60))
+                .is_some_and(|t| now - t > time::Duration::seconds(60))
         }
     }
 }
 
-fn mark_dead(job: &mut Job) {
+pub(crate) fn mark_dead(job: &mut Job) {
     job.status = Status::Failed;
     job.error = Some("worker exited unexpectedly".into());
     job.phase = None;
@@ -473,10 +518,10 @@ fn mark_dead(job: &mut Job) {
 
 /// Pure form of the liveness sweep over in-memory summaries (used by tests); returns changed jobs.
 #[cfg(test)]
-fn finalize_dead(jobs: &mut [Job], is_alive: impl Fn(u32) -> bool) -> Vec<Job> {
+fn finalize_dead(jobs: &mut [Job], is_running: impl Fn(u32) -> bool) -> Vec<Job> {
     let mut changed = Vec::new();
     for job in jobs {
-        if is_stale(job, &is_alive) {
+        if is_stale(job, &is_running) {
             mark_dead(job);
             job.updated_at = crate::now_rfc3339();
             changed.push(job.clone());
@@ -487,18 +532,18 @@ fn finalize_dead(jobs: &mut [Job], is_alive: impl Fn(u32) -> bool) -> Vec<Job> {
 
 /// Persisted liveness sweep. Each candidate is re-checked under the state lock against its job file,
 /// so a worker that finished between our read and the pid check keeps its real result.
-fn sweep_dead(store: &Store, is_alive: impl Fn(u32) -> bool) {
+fn sweep_dead(store: &Store, is_running: impl Fn(u32) -> bool) {
     let candidates: Vec<String> = store
         .load()
         .jobs
         .iter()
-        .filter(|j| is_stale(j, &is_alive))
+        .filter(|j| is_stale(j, &is_running))
         .map(|j| j.id.clone())
         .collect();
     for id in candidates {
         let mut orphaned = None;
         let updated = store.update_job(&id, |job| {
-            if is_stale(job, &is_alive) {
+            if is_stale(job, &is_running) {
                 // A background worker led its own process group: its opencode may have outlived it.
                 orphaned = job.pid;
                 mark_dead(job);
@@ -511,7 +556,7 @@ fn sweep_dead(store: &Store, is_alive: impl Fn(u32) -> bool) {
             // No job file (pruned or never written): fix the summary alone.
             let _ = store.update(|state| {
                 if let Some(job) = state.jobs.iter_mut().find(|j| j.id == id) {
-                    if is_stale(job, &is_alive) {
+                    if is_stale(job, &is_running) {
                         mark_dead(job);
                         job.updated_at = crate::now_rfc3339();
                     }

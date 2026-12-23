@@ -29,6 +29,8 @@ pub mod review;
 pub mod secrets;
 pub mod setup;
 pub mod state;
+#[cfg(test)]
+mod verify;
 pub mod worktree;
 
 /// Exit codes shared by every subcommand.

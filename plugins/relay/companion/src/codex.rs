@@ -306,7 +306,8 @@ const WINDOWS_SANDBOX: &str = "windows.sandbox=\"unelevated\"";
 /// It stays between runs, because the sandbox labels a folder once and then finds the label. It is
 /// emptied only when no run holds it: each run keeps a shared lock on a file beside the state, and
 /// cleaning needs the exclusive one. The system drops the lock of a process that died, so each run also
-/// leaves a file named after its codex: one that outlived its companion still counts as using it.
+/// leaves a file named after its codex: one that outlived its companion still counts as using it. Before
+/// the start there is no pid to name, so a `starting` file covers a companion that dies right then.
 #[derive(Debug)]
 pub struct TempRoot {
     pub path: PathBuf,
@@ -351,22 +352,42 @@ impl TempRoot {
         })
     }
 
-    /// Record the process that uses the directory.
-    fn used_by(&mut self, pid: u32) {
-        let marker = self.runs.join(pid.to_string());
-        if std::fs::write(&marker, "").is_ok() {
-            self.marker = Some(marker);
+    /// Record that a process using the directory is about to start, then which one it is.
+    fn mark(&mut self, name: &str) -> std::io::Result<()> {
+        let marker = self.runs.join(name);
+        std::fs::write(&marker, "")?;
+        if let Some(old) = self.marker.replace(marker) {
+            let _ = std::fs::remove_file(old);
         }
+        Ok(())
     }
 }
 
-/// Whether a codex whose companion died is still running; the files of those that ended are removed.
-/// A reused pid only puts the cleaning off.
+/// How long a `starting` file counts after its companion is gone: nobody knows whether codex started.
+const STARTING_COUNTS: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Whether the run behind a file in `codex-runs` may still use the directory. Asked only under the
+/// exclusive lock, that is, when no companion is running one. A reused pid only puts cleaning off.
+/// Explored in `crate::verify`.
+pub(crate) fn marker_counts(name: &str, age: Duration, is_alive: impl Fn(u32) -> bool) -> bool {
+    match name.parse() {
+        Ok(pid) => is_alive(pid),
+        Err(_) => name.starts_with("starting-") && age < STARTING_COUNTS,
+    }
+}
+
+/// Whether a codex whose companion died may still be running; files that no longer count are removed.
 fn survivors(runs: &Path) -> bool {
     let mut alive = false;
     for entry in std::fs::read_dir(runs).into_iter().flatten().flatten() {
-        let pid = entry.file_name().to_string_lossy().parse().unwrap_or(0);
-        if crate::process::is_alive(pid) {
+        let age = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .unwrap_or_default();
+        let name = entry.file_name();
+        if marker_counts(&name.to_string_lossy(), age, crate::process::is_alive) {
             alive = true;
         } else {
             let _ = std::fs::remove_file(entry.path());
@@ -548,9 +569,11 @@ pub fn run(
         }
     }
     crate::process::no_console_window(&mut cmd);
+    tmp.mark(&format!("starting-{}", std::process::id()))?;
     let mut child = cmd.spawn().map_err(spawn_error)?;
     let pid = child.id();
-    tmp.used_by(pid);
+    // If this fails, the `starting` file stays and still protects the directory.
+    let _ = tmp.mark(&pid.to_string());
     let mut stdin = child.stdin.take().expect("piped stdin");
     let prompt = spec.prompt.clone();
     std::thread::spawn(move || {

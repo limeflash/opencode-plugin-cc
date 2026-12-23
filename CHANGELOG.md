@@ -27,6 +27,11 @@ new name; the README says how to move.
 
 - A "Model unavailable" error now says what to do: pick a model from `/relay:models`, or declare it in opencode's config.
 
+### Fixed
+
+- A job whose worker died is marked failed even when another program has got its process id since.
+- Cancelling a job whose worker has just died also stops the opencode or Codex it started (macOS, Linux).
+
 ## 0.2.5 — 2026-12-21
 
 ### Added
