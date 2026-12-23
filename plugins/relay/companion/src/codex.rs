@@ -831,7 +831,6 @@ pub fn run(
     })
 }
 
-/// Lines as bytes, decoded leniently: one that is not UTF-8 must not end the reading.
 // ---------------------------------------------------------------------------------------------
 // taking over a Claude session
 
@@ -955,6 +954,7 @@ fn earlier_import(source: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Lines as bytes, decoded leniently: one that is not UTF-8 must not end the reading.
 fn read_lines(pipe: impl std::io::Read, mut on_line: impl FnMut(String) -> bool) {
     let mut reader = BufReader::new(pipe);
     let mut line = Vec::new();
