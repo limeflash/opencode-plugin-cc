@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/cover.webp" width="720" alt="Two robot hands, one terracotta and one teal, passing a glowing baton">
+
 # relay
 
 **Hand work from Claude Code to other coding agents, and get a second opinion from any model.**
