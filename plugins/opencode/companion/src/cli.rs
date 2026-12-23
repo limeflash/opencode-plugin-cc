@@ -328,7 +328,7 @@ impl Acc {
     }
 
     fn add(&mut self, o: &RunOutcome) {
-        if self.engine == Engine::Codex {
+        if self.engine == Engine::Codex && o.tokens != Tokens::default() {
             // Codex counts the whole thread: a second run in it already includes the first.
             self.tokens = Tokens::default();
         }
@@ -1111,6 +1111,16 @@ fn cmd_task(rest: &[OsString]) -> Result<i32> {
     // stdin is read only on an explicit `--prompt-file -`: Claude Code's Bash tool may leave stdin
     // as an open, silent pipe, and an implicit read would hang the command forever.
     let mut session = p.value("session").map(str::to_owned);
+    if engine == Engine::Codex {
+        // It goes on codex's command line, where a leading dash would make it an option.
+        let plain = |s: &String| {
+            s.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+        };
+        if let Some(s) = session.as_ref().filter(|s| !plain(s)) {
+            return usage(format!("invalid Codex session id {s}"));
+        }
+    }
     if resume {
         let candidate = jobs::resume_candidate(&jobs::list(&c.store), engine)?;
         session = Some(candidate.and_then(|j| j.opencode_session).ok_or_else(|| {

@@ -305,21 +305,36 @@ const WINDOWS_SANDBOX: &str = "windows.sandbox=\"unelevated\"";
 ///
 /// It stays between runs, because the sandbox labels a folder once and then finds the label. It is
 /// emptied only when no run holds it: each run keeps a shared lock on a file beside the state, and
-/// cleaning needs the exclusive one. The system drops the lock of a process that died.
+/// cleaning needs the exclusive one. The system drops the lock of a process that died, so each run also
+/// leaves a file named after its codex: one that outlived its companion still counts as using it.
 #[derive(Debug)]
 pub struct TempRoot {
     pub path: PathBuf,
+    runs: PathBuf,
+    marker: Option<PathBuf>,
     _lock: std::fs::File,
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        if let Some(marker) = &self.marker {
+            let _ = std::fs::remove_file(marker);
+        }
+    }
 }
 
 impl TempRoot {
     pub fn open(state_dir: &Path) -> anyhow::Result<Self> {
         std::fs::create_dir_all(state_dir)?;
         let path = temp_path(state_dir);
+        let runs = state_dir.join("codex-runs");
+        std::fs::create_dir_all(&runs)?;
         let lock = open_lock(&state_dir.join("codex-tmp.lock"))?;
         match lock.try_lock() {
             Ok(()) => {
-                empty_dir(&path);
+                if !survivors(&runs) {
+                    empty_dir(&path);
+                }
                 lock.unlock()?;
             }
             Err(std::fs::TryLockError::WouldBlock) => {}
@@ -328,8 +343,36 @@ impl TempRoot {
         lock.lock_shared()?;
         create_private(&path, state_dir)
             .with_context(|| format!("Codex temp directory {}", path.display()))?;
-        Ok(Self { path, _lock: lock })
+        Ok(Self {
+            path,
+            runs,
+            marker: None,
+            _lock: lock,
+        })
     }
+
+    /// Record the process that uses the directory.
+    fn used_by(&mut self, pid: u32) {
+        let marker = self.runs.join(pid.to_string());
+        if std::fs::write(&marker, "").is_ok() {
+            self.marker = Some(marker);
+        }
+    }
+}
+
+/// Whether a codex whose companion died is still running; the files of those that ended are removed.
+/// A reused pid only puts the cleaning off.
+fn survivors(runs: &Path) -> bool {
+    let mut alive = false;
+    for entry in std::fs::read_dir(runs).into_iter().flatten().flatten() {
+        let pid = entry.file_name().to_string_lossy().parse().unwrap_or(0);
+        if crate::process::is_alive(pid) {
+            alive = true;
+        } else {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    alive
 }
 
 /// Windows: inside the workspace's state. Elsewhere: a short path under the system temp directory,
@@ -485,7 +528,7 @@ pub fn run(
     opts: &Options,
     on_progress: &mut dyn FnMut(&Progress),
 ) -> anyhow::Result<RunOutcome> {
-    let tmp = TempRoot::open(&opts.state_dir)?;
+    let mut tmp = TempRoot::open(&opts.state_dir)?;
     let env = run_env(opts, spec.profile, &tmp.path, |name| {
         std::env::var_os(name).is_some()
     });
@@ -507,6 +550,7 @@ pub fn run(
     crate::process::no_console_window(&mut cmd);
     let mut child = cmd.spawn().map_err(spawn_error)?;
     let pid = child.id();
+    tmp.used_by(pid);
     let mut stdin = child.stdin.take().expect("piped stdin");
     let prompt = spec.prompt.clone();
     std::thread::spawn(move || {
@@ -990,7 +1034,15 @@ mod tests {
         let last = TempRoot::open(state.path()).expect("last");
         assert_eq!(std::fs::read_dir(&last.path).expect("dir").count(), 0);
         let path = last.path.clone();
+        std::fs::write(&file, "x").expect("write");
         drop(last);
+        // A codex that outlived its companion: no lock any more, but the process is there.
+        let marker = state.path().join("codex-runs");
+        std::fs::write(marker.join(std::process::id().to_string()), "").expect("write");
+        std::fs::write(marker.join("0"), "").expect("write");
+        drop(TempRoot::open(state.path()).expect("orphan"));
+        assert!(file.exists(), "cleaned under a codex without a companion");
+        assert_eq!(std::fs::read_dir(&marker).expect("dir").count(), 1);
         let _ = std::fs::remove_dir_all(path);
     }
 

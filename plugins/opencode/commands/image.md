@@ -27,4 +27,5 @@ There every single-quote mark inside — `'`, `‘`, `’`, `‚` or `‛` — i
 - Tell the user where the picture was saved, then open it with `Read` to check that it shows what was
   asked. Say so if it does not; do not make another one unasked, each one uses the user's ChatGPT limit.
 - An existing file is replaced only with `--force`, and only when the user asked for that.
-- If Codex is missing or not signed in, tell the user to run `!codex login`. Never ask for an API key.
+- If Codex is not installed, tell the user to run `!npm i -g @openai/codex` and then `!codex login`; if
+  it is only not signed in, `!codex login`. Never ask for an API key.

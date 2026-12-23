@@ -11,7 +11,9 @@
   commands start in parallel (they lost write access otherwise), and always passes `windows.sandbox`.
 - A Codex command that gives no result for 10 minutes stops the run and is named in the error.
 - `--env`, `--command-timeout` and the matching `/opencode:setup --codex-…` settings.
-- `/opencode:image`: pictures from ChatGPT's image generation through Codex's sign-in.
+- `/opencode:image`: pictures from ChatGPT's image generation through Codex's sign-in. After updating,
+  run `/reload-plugins` in open sessions: an older version does not know this kind of job and starts a
+  new job list for the repository (the old one is kept beside it as a `.corrupt` file).
 
 ### Changed
 

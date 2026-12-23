@@ -13,8 +13,8 @@ $ARGUMENTS
 
 If the request is empty, ask what Codex should do, and stop.
 
-- `--background` → run the subagent in the background; `--wait` or neither → foreground. These two are
-  Claude-side only.
+- Always run the subagent in the foreground and leave `--background` and `--wait` in the request: the
+  companion runs a background task itself, and the subagent returns its job id.
 - If the request has `--resume`, `--fresh` or `--fork`, do not ask about sessions. Otherwise check:
 
 ```bash

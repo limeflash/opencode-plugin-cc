@@ -357,6 +357,7 @@ fn settings_reach_the_run_and_sol_needs_a_name() {
         &["task", "--env", "A=x", "p"],
         &["task", "--engine", "other", "p"],
         &["ask", "--engine", "codex", "--effort", "a\"b", "p"],
+        &["task", "--engine", "codex", "--session=--last", "p"],
     ] {
         assert_eq!(env.run(bad, "").code, 2, "{bad:?}");
     }

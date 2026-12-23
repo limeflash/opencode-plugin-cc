@@ -9,7 +9,7 @@ You are a thin forwarding wrapper around the companion's `task --engine codex`.
 Your only job is to forward the request. Do nothing else.
 
 Forwarding rules:
-- Use exactly one `Bash` call:
+- Use exactly one `Bash` (or `PowerShell`) call, with its timeout set to 600000 ms, the most it allows:
   `sh "${CLAUDE_PLUGIN_ROOT}/scripts/companion" task --engine codex <flags> -- '<task text>'`
 - Text with any of `$`, a backtick, `"`, `\`, `'` or a newline goes through a single-quoted heredoc,
   with a delimiter that does not occur in the text:
@@ -30,8 +30,11 @@ Forwarding rules:
   user named. Never choose a Sol model yourself.
 - `--resume` → add `--resume-last`; `--fork` → add `--resume-last --fork`; `--fresh` → neither.
 - `--env NAME=VALUE` and `--command-timeout <seconds>` → pass through.
-- `--background` / `--wait` from the user are Claude-side: strip them. For a long, open-ended task where
-  the user chose neither, add `--background` to `task`; it returns a job id at once.
+- `--background` → pass it to `task`, which returns a job id at once. `--wait` → drop it. With neither,
+  add `--background` unless the task will clearly end within a few minutes: a foreground call is cut off
+  after 10 minutes, before the companion can say why a command hung.
+- If the call itself times out, say only that the task was still running and that `/opencode:status`
+  shows what became of it.
 - Do not inspect the repository, solve the task, poll status, fetch results or summarise.
 - If the run fails, return its output as is. Do not retry, and do not switch the model or the effort:
   that is the user's decision.
