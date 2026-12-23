@@ -349,6 +349,9 @@ Verified with codex-cli 0.180.0 (Windows on CI, `windows.sandbox = "unelevated"`
   `enabled=false` alone stops Codex from starting when a plugin brings the server. `--no-mcp` lists the
   servers and gives each a dummy transport with `enabled=false`; if listing fails, the run does not start.
 - `turn.completed` counts the whole thread, so a resumed run's total includes the earlier ones.
+- `transfer` is the one use of `codex app-server`: only its `externalAgentConfig/import` can import a
+  Claude session. The report names the new thread; for a session that has not changed since the last
+  import it is empty, and the id is in `$CODEX_HOME/external_agent_session_imports.json`.
 - An image is stored as `$CODEX_HOME/generated_images/<thread id>/*.png`.
 
 `.github/scripts/codex-sandbox-e2e.py` checks the sandbox part with the real CLI and a mock model.

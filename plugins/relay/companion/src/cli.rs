@@ -34,6 +34,7 @@ const SUBCOMMANDS: &[&str] = &[
     "status",
     "result",
     "cancel",
+    "transfer",
     "models",
     "hook",
 ];
@@ -51,6 +52,7 @@ fn usage_for(sub: &str) -> &'static str {
         "status" => "status [job-id] [--all] [--wait] [--timeout-ms N] [--json] [--cwd DIR]",
         "result" => "result [job-id] [--json] [--cwd DIR]",
         "cancel" => "cancel [job-id] [--json] [--cwd DIR]",
+        "transfer" => "transfer [--source CLAUDE-JSONL] [--json] [--cwd DIR]",
         "models" => "models [filter] [--json] [--cwd DIR]",
         "hook" => "hook session-start|session-end|stop",
         _ => "",
@@ -140,6 +142,13 @@ fn spec_for(sub: &str) -> Spec {
             short: &[('C', "cwd")],
             free_text_after_first_positional: false,
         },
+        "transfer" => Spec {
+            values: &["cwd", "source"],
+            multi: &[],
+            flags: &["json"],
+            short: &[('C', "cwd")],
+            free_text_after_first_positional: false,
+        },
         "status" => Spec {
             values: &["cwd", "timeout-ms"],
             multi: &[],
@@ -215,6 +224,7 @@ pub fn run(argv: Vec<OsString>) -> i32 {
         "status" => cmd_status(rest),
         "result" => cmd_result(rest),
         "cancel" => cmd_cancel(rest),
+        "transfer" => cmd_transfer(rest),
         "models" => cmd_models(rest),
         "setup" => cmd_setup(rest),
         "hook" => match rest.first() {
@@ -1771,6 +1781,45 @@ fn cmd_cancel(rest: &[OsString]) -> Result<i32> {
         print_json(&job_json(&cancelled));
     } else {
         print!("{}", render::cancelled(&cancelled));
+    }
+    Ok(exit::OK)
+}
+
+// ---------------------------------------------------------------------------------------------
+// transfer
+
+/// This Claude Code session as a Codex thread the user can go on with. No job: it takes a second and
+/// asks no model.
+fn cmd_transfer(rest: &[OsString]) -> Result<i32> {
+    let p = args::parse(rest, &spec_for("transfer"))?;
+    let c = ctx(&p)?;
+    if !p.positionals.is_empty() {
+        return usage("transfer takes no text; name another session with --source");
+    }
+    let source = match p.value("source") {
+        Some(file) => c.cwd.join(file),
+        None => std::env::var(crate::SESSION_ID_ENV)
+            .ok()
+            .and_then(|id| codex::claude_transcript(&id))
+            .ok_or_else(|| {
+                anyhow!("Could not find this Claude session's file. Name it with --source ~/.claude/projects/<project>/<session>.jsonl")
+            })?,
+    };
+    let thread = codex::import_claude_session(&source, &c.cwd)?;
+    // Codex reads the file itself, so nothing can be redacted on the way.
+    let secrets = std::fs::read(&source)
+        .map(|text| secrets::redact(&String::from_utf8_lossy(&text)).total())
+        .unwrap_or_default();
+    if c.json {
+        print_json(&json!({"thread": thread, "source": source, "secrets": secrets}));
+        return Ok(exit::OK);
+    }
+    println!("This Claude session is now Codex thread {thread}.\nContinue it with: codex resume {thread}");
+    if secrets > 0 {
+        println!(
+            "\nWarning: the session has {secrets} place(s) that look like keys or passwords. They were copied as \
+             they are, and go to OpenAI when you continue the thread."
+        );
     }
     Ok(exit::OK)
 }

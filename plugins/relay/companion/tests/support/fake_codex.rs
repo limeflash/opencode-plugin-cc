@@ -23,6 +23,7 @@ fn main() {
         // The command a hung run left running, or somebody else's Codex.
         Some("sleep") => return std::thread::sleep(Duration::from_secs(60)),
         Some("sandbox") => return log(&args, ""),
+        Some("app-server") => return import(&mode),
         Some("mcp") if mode == "mcp-broken" => {
             eprintln!("Error: invalid configuration");
             std::process::exit(1);
@@ -96,6 +97,50 @@ fn main() {
             answer("Here it is.");
         }
         _ => answer("fake answer"),
+    }
+}
+
+/// The part of `codex app-server` that imports a Claude session.
+fn import(mode: &str) {
+    for line in std::io::stdin().lines() {
+        let message: Value = serde_json::from_str(&line.expect("line")).expect("json");
+        match message["method"].as_str().expect("method") {
+            "initialize" => event(json!({"id": message["id"], "result": {}})),
+            "externalAgentConfig/import" if mode == "import-old" => event(
+                json!({"id": message["id"], "error": {"code": -32601, "message": "unknown method"}}),
+            ),
+            "externalAgentConfig/import" => {
+                let session = &message["params"]["migrationItems"][0]["details"]["sessions"][0];
+                let source = session["path"].as_str().expect("path");
+                let (ok, failed) = match mode {
+                    "import-again" => {
+                        let home = std::env::var_os("CODEX_HOME").expect("CODEX_HOME");
+                        let ledger = json!({"records": [{"source_path": source, "imported_thread_id": "thread-old"}]});
+                        std::fs::create_dir_all(&home).expect("home");
+                        std::fs::write(
+                            std::path::Path::new(&home).join("external_agent_session_imports.json"),
+                            ledger.to_string(),
+                        )
+                        .expect("ledger");
+                        (json!([]), json!([]))
+                    }
+                    "import-fails" => (json!([]), json!([{"message": "session was not detected"}])),
+                    _ => {
+                        assert!(std::path::Path::new(source).is_file());
+                        (
+                            json!([{"source": source, "target": "thread-new"}]),
+                            json!([]),
+                        )
+                    }
+                };
+                event(json!({"id": message["id"], "result": {"importId": "i"}}));
+                event(
+                    json!({"method": "externalAgentConfig/import/completed", "params": {"importId": "i",
+                    "itemTypeResults": [{"itemType": "SESSIONS", "successes": ok, "failures": failed}]}}),
+                );
+            }
+            _ => {}
+        }
     }
 }
 

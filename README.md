@@ -128,6 +128,7 @@ In Codex the commands are skills: `$opencode-review`, `$opencode-rescue`, `$open
 | **`/relay:status`** `[id]` | Running and recent jobs: phase, elapsed time, model, tokens, cost. |
 | **`/relay:result`** `[id]` | The stored output of a finished job. |
 | **`/relay:cancel`** `[id]` | Stops a background job and its whole process tree. |
+| **`/relay:transfer`** | Copies this Claude session into a Codex thread, to go on with `codex resume`. Warns if it contains keys: Codex reads the file as it is. |
 | **`/relay:models`** `[filter]` | Models opencode can use, plus your aliases and default. |
 | **`/relay:setup`** | Health check, default model, aliases, stop-time review gate. |
 

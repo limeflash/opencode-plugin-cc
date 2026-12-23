@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::opencode::{Progress, RunOutcome, RunSpec, Tokens, ToolCall, REPO_LOCATING_ENV};
 use crate::permissions::Profile;
@@ -189,8 +189,21 @@ pub fn home() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("CODEX_HOME").filter(|d| !d.is_empty()) {
         return Some(dir.into());
     }
+    user_home().map(|d| d.join(".codex"))
+}
+
+fn user_home() -> Option<PathBuf> {
     let user = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    std::env::var_os(user).map(|d| PathBuf::from(d).join(".codex"))
+    std::env::var_os(user).map(PathBuf::from)
+}
+
+/// Windows: a resolved path without the `\\?\` that `canonicalize` puts before `C:\…`. Codex compares and
+/// labels plain paths.
+fn plain_path(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -253,14 +266,10 @@ pub fn check_add_dir(dir: &Path) -> Result<PathBuf, String> {
             dir.display()
         ));
     }
-    let text = dir
-        .to_str()
-        .ok_or_else(|| format!("--add-dir: not a Unicode path: {}", dir.display()))?;
-    // Windows: Codex compares and labels plain paths, not the `\\?\C:\…` form canonicalize gives.
-    Ok(match text.strip_prefix(r"\\?\") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
-        _ => dir,
-    })
+    if dir.to_str().is_none() {
+        return Err(format!("--add-dir: not a Unicode path: {}", dir.display()));
+    }
+    Ok(plain_path(dir))
 }
 
 fn protected(dir: &Path, temp: &Path, home: Option<&Path>, data: &Path) -> Option<&'static str> {
@@ -823,6 +832,129 @@ pub fn run(
 }
 
 /// Lines as bytes, decoded leniently: one that is not UTF-8 must not end the reading.
+// ---------------------------------------------------------------------------------------------
+// taking over a Claude session
+
+/// The transcript Claude Code keeps of the session `id`.
+pub fn claude_transcript(id: &str) -> Option<PathBuf> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    let projects = std::fs::read_dir(user_home()?.join(".claude").join("projects")).ok()?;
+    projects
+        .flatten()
+        .map(|project| project.path().join(format!("{id}.jsonl")))
+        .find(|file| file.is_file())
+}
+
+/// Have Codex import a Claude Code transcript as a thread of its own; returns the thread id. Nothing
+/// goes to a model. Only `codex app-server` can do this, so it is started for the one request.
+pub fn import_claude_session(source: &Path, cwd: &Path) -> anyhow::Result<String> {
+    let source = plain_path(
+        source
+            .canonicalize()
+            .with_context(|| format!("Claude session not found: {}", source.display()))?,
+    );
+    let cwd = plain_path(cwd.canonicalize()?);
+    let mut cmd = Command::new(codex_bin());
+    cmd.arg("app-server")
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    crate::process::no_console_window(&mut cmd);
+    let mut child = cmd.spawn().map_err(spawn_error)?;
+    let result = import_over(&mut child, &source, &cwd);
+    crate::process::kill_tree(child.id(), Duration::ZERO);
+    let _ = child.kill();
+    let _ = child.wait();
+    match result? {
+        Some(thread) => Ok(thread),
+        // Not imported again because nothing changed since the last time.
+        None => earlier_import(&source).context(
+            "Codex imported nothing: the session has no messages it can use, or they are all imported already",
+        ),
+    }
+}
+
+const IMPORT_LIMIT: Duration = Duration::from_secs(120);
+
+fn import_over(
+    child: &mut std::process::Child,
+    source: &Path,
+    cwd: &Path,
+) -> anyhow::Result<Option<String>> {
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || read_lines(stdout, |line| tx.send(line).is_ok()));
+    let mut send = |message: Value| writeln!(stdin, "{message}");
+    send(json!({"id": 1, "method": "initialize", "params": {
+        "clientInfo": {"name": "relay", "title": "relay", "version": env!("CARGO_PKG_VERSION")},
+        "capabilities": {"experimentalApi": false, "requestAttestation": false}}}))?;
+    let until = Instant::now() + IMPORT_LIMIT;
+    loop {
+        let line = match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout) => anyhow::bail!(
+                "Codex did not finish importing the session within {}s",
+                IMPORT_LIMIT.as_secs()
+            ),
+            Err(RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("Codex ended before the session was imported")
+            }
+        };
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if message["error"]["code"] == -32601 {
+            anyhow::bail!("This Codex cannot import Claude sessions; update it with `npm install -g @openai/codex@latest`");
+        }
+        if let Some(error) = message["error"]["message"].as_str() {
+            anyhow::bail!("Codex could not import the session: {error}");
+        }
+        if message["id"] == 1 {
+            send(json!({"method": "initialized", "params": {}}))?;
+            send(
+                json!({"id": 2, "method": "externalAgentConfig/import", "params": {"migrationItems": [{
+                "itemType": "SESSIONS", "description": "Claude Code session", "cwd": null,
+                "details": {"sessions": [{"path": source, "cwd": cwd, "title": null}]}}]}}),
+            )?;
+        }
+        if message["method"] == "externalAgentConfig/import/completed" {
+            return imported_thread(&message["params"]);
+        }
+    }
+}
+
+/// The thread in the report of a finished import; `None` if there was nothing new.
+fn imported_thread(report: &Value) -> anyhow::Result<Option<String>> {
+    let results = report["itemTypeResults"].as_array();
+    let all = |key: &'static str| {
+        results
+            .into_iter()
+            .flatten()
+            .flat_map(move |r| r[key].as_array().into_iter().flatten())
+    };
+    if let Some(failure) = all("failures").next() {
+        let why = failure["message"].as_str().unwrap_or("no reason given");
+        anyhow::bail!("Codex could not import the session: {why}");
+    }
+    Ok(all("successes").find_map(|s| s["target"].as_str().map(str::to_owned)))
+}
+
+/// Codex's own note of the last import of `source`.
+fn earlier_import(source: &Path) -> Option<String> {
+    let ledger = std::fs::read(home()?.join("external_agent_session_imports.json")).ok()?;
+    let ledger: Value = serde_json::from_slice(&ledger).ok()?;
+    ledger["records"]
+        .as_array()?
+        .iter()
+        .rfind(|r| r["source_path"].as_str().map(Path::new) == Some(source))?["imported_thread_id"]
+        .as_str()
+        .map(str::to_owned)
+}
+
 fn read_lines(pipe: impl std::io::Read, mut on_line: impl FnMut(String) -> bool) {
     let mut reader = BufReader::new(pipe);
     let mut line = Vec::new();

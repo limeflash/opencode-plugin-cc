@@ -223,6 +223,53 @@ fn another_folder_and_no_mcp_reach_the_run() {
 }
 
 #[test]
+fn this_claude_session_becomes_a_codex_thread() {
+    let env = Env::new();
+    let home = tempfile::tempdir().expect("tempdir");
+    let transfer = |more: &[&str], mode: &str| {
+        let o = env
+            .command(mode)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .arg("transfer")
+            .args(more)
+            .output()
+            .expect("run");
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (o.status.code(), text(&o.stdout), text(&o.stderr))
+    };
+    let (code, _, err) = transfer(&[], "");
+    assert_eq!(code, Some(1));
+    assert!(err.contains("--source"), "{err}");
+
+    // `test-session` is the session id the tests run under.
+    let project = home.path().join(".claude/projects/-some-project");
+    std::fs::create_dir_all(&project).expect("mkdir");
+    let file = project.join("test-session.jsonl");
+    std::fs::write(&file, "{\"type\":\"user\"}\n").expect("write");
+    let (code, out, err) = transfer(&[], "");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("codex resume thread-new"), "{out}");
+    assert!(!out.contains("Warning"), "{out}");
+
+    let key = format!("ghp_{}", "a1B2".repeat(9));
+    std::fs::write(&file, format!("{{\"text\":\"{key}\"}}\n")).expect("write");
+    let (_, out, _) = transfer(&["--source", file.to_str().expect("path")], "import-again");
+    assert!(out.contains("codex resume thread-old"), "{out}");
+    assert!(out.contains("Warning: the session has 1 place"), "{out}");
+    assert!(!out.contains(&key), "{out}");
+
+    for (mode, why) in [
+        ("import-fails", "session was not detected"),
+        ("import-old", "update it with"),
+    ] {
+        let (code, _, err) = transfer(&[], mode);
+        assert_eq!(code, Some(1));
+        assert!(err.contains(why), "{err}");
+    }
+}
+
+#[test]
 fn a_hung_command_stops_only_our_own_processes() {
     let env = Env::new();
     // Somebody else's Codex: same program, not started by the companion.
