@@ -17,8 +17,46 @@ pub struct Report {
     pub gate_model: Option<String>,
     pub aliases: std::collections::BTreeMap<String, String>,
     pub review_gate: bool,
+    pub codex: CodexReport,
     pub actions_taken: Vec<String>,
     pub next_steps: Vec<String>,
+}
+
+/// The second engine. Optional: `ready` is about opencode alone.
+#[derive(Debug, Clone, Serialize)]
+pub struct CodexReport {
+    pub version: Option<String>,
+    /// `ChatGPT` or `API key`; never the credential itself.
+    pub login: Option<String>,
+    pub model: String,
+    pub effort: String,
+    pub command_timeout: u64,
+    /// Names only: a value may be private.
+    pub env: Vec<String>,
+}
+
+fn codex_report(prefs: &crate::state::CodexPrefs) -> CodexReport {
+    use crate::codex;
+    let version = codex::version();
+    CodexReport {
+        login: version
+            .as_ref()
+            .and_then(|_| codex::login())
+            .map(str::to_owned),
+        version,
+        model: prefs
+            .model
+            .clone()
+            .unwrap_or_else(|| codex::DEFAULT_MODEL.into()),
+        effort: prefs
+            .effort
+            .clone()
+            .unwrap_or_else(|| codex::DEFAULT_EFFORT.into()),
+        command_timeout: prefs
+            .command_timeout
+            .unwrap_or(codex::COMMAND_TIMEOUT.as_secs()),
+        env: prefs.env.keys().cloned().collect(),
+    }
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
@@ -197,6 +235,10 @@ pub fn report(store: &crate::state::Store, actions_taken: Vec<String>) -> Report
             );
         }
     }
+    let codex = codex_report(&config.codex);
+    if codex.version.is_some() && codex.login.is_none() {
+        next_steps.push("Optional: sign Codex in with `!codex login`.".to_owned());
+    }
     Report {
         ready,
         opencode: version
@@ -209,6 +251,7 @@ pub fn report(store: &crate::state::Store, actions_taken: Vec<String>) -> Report
         gate_model: config.gate_model,
         aliases: config.aliases,
         review_gate: config.stop_review_gate,
+        codex,
         actions_taken,
         next_steps,
     }
@@ -259,6 +302,25 @@ pub fn render(report: &Report) -> String {
         "- Review gate: {}\n",
         if report.review_gate { "on" } else { "off" }
     ));
+    let codex = &report.codex;
+    match &codex.version {
+        Some(v) => {
+            t.push_str(&format!(
+                "- Codex: {v} ({}), model {}, effort {}, command timeout {}s\n",
+                match &codex.login {
+                    Some(how) => format!("signed in with {how}"),
+                    None => "not signed in".into(),
+                },
+                codex.model,
+                codex.effort,
+                codex.command_timeout
+            ));
+            if !codex.env.is_empty() {
+                t.push_str(&format!("- Codex variables: {}\n", codex.env.join(", ")));
+            }
+        }
+        None => t.push_str("- Codex: not installed (optional)\n"),
+    }
     if !report.actions_taken.is_empty() {
         t.push_str("\n### Actions taken\n\n");
         for a in &report.actions_taken {

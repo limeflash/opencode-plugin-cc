@@ -15,7 +15,7 @@ Execution mode:
 - Otherwise estimate the size (`git status --short --untracked-files=all`, `git diff --shortstat --cached`, `git diff --shortstat`; with `--base <ref>`: `git diff --shortstat <ref>...HEAD`). Untracked files count as reviewable work. For a clearly tiny change (about 1–2 files) run in the foreground; for a larger change add `--background`.
 - Only say there is nothing to review when the relevant scope is really empty.
 
-Run (the raw arguments as ONE single-quoted word, each `'` inside written as `'\''`; never double quotes, which would expand `$(...)`, backticks, `"` and `\`). Put `--background` first inside the same quoted word when backgrounding, e.g. `review '--background <args>'`:
+Run (the raw arguments as ONE single-quoted word, each `'` inside written as `'\''`; never double quotes, which would expand `$(...)`, backticks, `"` and `\`). Put `--background` first inside the same quoted word when backgrounding, e.g. `review '--background <arguments>'`:
 
 ```bash
 sh "<plugin root>/scripts/companion" review '<raw arguments>'

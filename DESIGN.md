@@ -288,10 +288,10 @@ user sees: in a scratch index (`GIT_INDEX_FILE`) `read-tree HEAD`, `add -A` (hon
 parent on an unborn branch). The user's index, files and refs are untouched. Then
 `git worktree add -b opencode/<job-id> <state>/worktrees/<job-id> <base>`, run opencode there, and
 report the branch, the `--stat`, and how to take it: from a snapshot
-`git diff --binary <base> opencode/<job-id> | git apply` (only opencode's edits); from a clean `HEAD`
+`git diff --binary <base> opencode/<job-id> | git apply` (only the task's edits); from a clean `HEAD`
 also `merge` / `cherry-pick`; and `worktree remove --force` + `branch -D` to drop it. When opencode
 changed nothing, the worktree and branch are removed automatically. Changes are auto-committed in the worktree branch
-(`git add -A && git commit -m "opencode: <summary>"`) so they survive worktree removal.
+(`git add -A && git commit -m "<engine>: <summary>"`) so they survive worktree removal.
 
 ## 9. Hooks (`hook.rs`)
 
@@ -316,7 +316,37 @@ JSON/markdown report: opencode found? path, `--version`; node/npm present (for i
 default model and aliases; gate on/off; actions taken; next steps (install command, `!opencode auth
 login`, set a default model). `ready` = opencode present and ≥1 provider.
 
-## 11. Quality bar
+## 11. The Codex engine (`codex.rs`)
+
+`--engine codex` on `ask`, `review`, `adversarial-review`, `task`; `image` always uses it. The engine is
+stored on the request and the job (absent = opencode). Everything around the run is shared.
+
+**`codex exec --json`, not `app-server`.** The app server is marked experimental and is one long-lived
+process for all threads; a job here is one process that can be timed, killed and reported alone. `exec`
+has `resume`, `fork` and an event at the start and the end of each command. What it lacks is a command's
+output while it runs, which only the app server streams.
+
+Verified with codex-cli 0.180.0 (Windows on CI, `windows.sandbox = "unelevated"`):
+
+- `TEMP`/`TMP` of the process become writable roots, with rights granted on the whole tree. Hence
+  `TempRoot`: one persistent directory per workspace. Every run holds a shared lock on `codex-tmp.lock`;
+  emptying it needs the exclusive lock.
+- Labels live in `$CODEX_HOME/cap_sid`, written without a lock. Four commands started together in a new
+  folder lost writes in 4 of 10 runs, on a small and on a large project, and Codex still exited with 0.
+  After `codex sandbox -P :workspace … cmd /c "exit 0"` alone: 0 of 10. Those run one at a time
+  (`codex-sandbox.lock`). The companion never writes `cap_sid`.
+- Without `windows.sandbox` a `workspace-write` run is read-only, again with exit 0. The setting is
+  passed on every run, and a write run whose edits were refused for that reason fails.
+- Commands print in the code page of the console Codex runs in. A hidden console has the OEM one, where
+  Cyrillic output turns into `?`. So Codex is started by `opencode-companion codex-host <codex> …`, which
+  sets its own hidden console to UTF-8 first (`chcp 65001`).
+- `exec resume` and `exec fork` have no `--sandbox`; `-c sandbox_mode="…"` does the same.
+- `turn.completed` counts the whole thread, so a resumed run's total includes the earlier ones.
+- An image is stored as `$CODEX_HOME/generated_images/<thread id>/*.png`.
+
+`.github/scripts/codex-sandbox-e2e.py` checks the sandbox part with the real CLI and a mock model.
+
+## 12. Quality bar
 
 - Rust 2021, MSRV 1.80, `#![forbid(unsafe_code)]` except the tiny unix `setsid`/`kill` shim (use the
   `nix` crate or `libc` in one module with a SAFETY comment).

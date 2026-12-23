@@ -85,6 +85,36 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+  # The real Codex CLI in its own sandbox against a mock model: no login, no keys. Pinned, because the
+  # Windows sandbox behaviour the companion works around is that of this version.
+  codex-sandbox:
+    name: codex sandbox (${{ matrix.os }}, ${{ matrix.size }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, size: small }
+          - { os: windows-latest, size: big }
+          - { os: macos-latest, size: small }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugins/opencode/companion
+      - run: npm i -g @openai/codex@0.180.0
+      - name: write task with parallel commands, an edit and tests
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          cargo build --quiet --locked --bin opencode-companion --manifest-path plugins/opencode/companion/Cargo.toml
+          exe=plugins/opencode/companion/target/debug/opencode-companion
+          if [ "$RUNNER_OS" = Windows ]; then exe="$exe.exe"; fi
+          python3 .github/scripts/codex-sandbox-e2e.py "$exe" "${{ matrix.size }}"
+
   plugin:
     runs-on: ubuntu-latest
     steps:

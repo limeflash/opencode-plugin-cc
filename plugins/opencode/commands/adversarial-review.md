@@ -1,6 +1,6 @@
 ---
 description: Run an opencode review that challenges the implementation approach, design choices and assumptions
-argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <model|alias>] [focus ...]'
+argument-hint: '[--wait|--background] [--engine codex] [--base <ref>] [--scope auto|working-tree|branch] [--model <model|alias>] [focus ...]'
 disable-model-invocation: true
 allowed-tools: Read, Glob, Grep, Bash(sh:*), PowerShell(& *companion.ps1*), Bash(git:*), AskUserQuestion
 ---
