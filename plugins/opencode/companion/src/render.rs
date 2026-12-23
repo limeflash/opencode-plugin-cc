@@ -1,6 +1,6 @@
 //! Markdown for status, single-job status, result, cancel and task output.
 
-use crate::jobs::{Job, Kind, Status};
+use crate::jobs::{Engine, Job, Kind, Status};
 
 fn status_word(status: Status) -> &'static str {
     match status {
@@ -19,6 +19,7 @@ fn kind_word(kind: Kind) -> &'static str {
         Kind::AdversarialReview => "adversarial-review",
         Kind::Task => "task",
         Kind::StopGate => "stop-gate",
+        Kind::Image => "image",
     }
 }
 
@@ -30,7 +31,24 @@ fn usage_cell(job: &Job) -> String {
     if job.tokens.total == 0 && job.cost == 0.0 {
         return "-".into();
     }
-    format!("{} · ${:.4}", tokens_short(job.tokens.total), job.cost)
+    usage(job.engine, tokens_short(job.tokens.total), job.cost)
+}
+
+/// Tokens and cost. Codex reports no cost, so none is shown.
+fn usage(engine: Engine, tokens: String, cost: f64) -> String {
+    match engine {
+        Engine::Opencode => format!("{tokens} · ${cost:.4}"),
+        Engine::Codex => tokens,
+    }
+}
+
+/// The model, with the effort where the run names one.
+fn model_cell(job: &Job) -> String {
+    let model = job.model.as_deref().unwrap_or("default");
+    match &job.effort {
+        Some(effort) => format!("{model} ({effort})"),
+        None => model.to_owned(),
+    }
 }
 
 fn job_elapsed(job: &Job) -> String {
@@ -62,7 +80,7 @@ pub fn status_table(jobs: &[Job], gate_enabled: bool) -> String {
             status_word(job.status),
             cell(job.phase.as_deref().unwrap_or("-")),
             job_elapsed(job),
-            cell(job.model.as_deref().unwrap_or("default")),
+            cell(&model_cell(job)),
             usage_cell(job),
             cell(&job.summary),
         ));
@@ -83,22 +101,22 @@ pub fn job_detail(job: &Job, log_tail: &[String]) -> String {
     text.push_str(&format!("- Status: {status}\n"));
     text.push_str(&format!("- Kind: {}\n", kind_word(job.kind)));
     text.push_str(&format!("- Elapsed: {}\n", job_elapsed(job)));
-    text.push_str(&format!(
-        "- Model: {}\n",
-        job.model.as_deref().unwrap_or("default")
-    ));
+    text.push_str(&format!("- Model: {}\n", model_cell(job)));
     text.push_str(&format!(
         "- Mode: {}\n",
         if job.write { "write" } else { "read-only" }
     ));
     if let Some(session) = &job.opencode_session {
-        text.push_str(&format!("- opencode session: {session}\n"));
+        text.push_str(&format!("- {} session: {session}\n", job.engine.name()));
     }
     if job.tokens.total > 0 || job.cost != 0.0 {
         text.push_str(&format!(
-            "- Usage: {} tokens · ${:.4}\n",
-            tokens_short(job.tokens.total),
-            job.cost
+            "- Usage: {}\n",
+            usage(
+                job.engine,
+                format!("{} tokens", tokens_short(job.tokens.total)),
+                job.cost
+            )
         ));
     }
     if let Some(wt) = &job.worktree {
@@ -137,16 +155,19 @@ pub fn job_detail(job: &Job, log_tail: &[String]) -> String {
 }
 
 /// The `— <model> · <tokens> tok · $<cost>` footer line.
-pub fn footer(model: Option<&str>, tokens: u64, cost: f64) -> String {
+pub fn footer(job: &Job) -> String {
     format!(
-        "— {} · {} tok · ${:.4}",
-        model.unwrap_or("default"),
-        tokens_short(tokens),
-        cost
+        "— {} · {}",
+        model_cell(job),
+        usage(
+            job.engine,
+            format!("{} tok", tokens_short(job.tokens.total)),
+            job.cost
+        )
     )
 }
 
-/// Stored result + touched files + `continue in opencode: opencode -s <id>` + `/opencode:rescue --resume`.
+/// Stored result + touched files + how to continue the session, in the engine itself and from here.
 pub fn result(job: &Job) -> String {
     let mut text = String::new();
     let rendered = job
@@ -179,15 +200,19 @@ pub fn result(job: &Job) -> String {
     }
     let is_review = matches!(job.kind, Kind::Review | Kind::AdversarialReview);
     if !is_review && (job.tokens.total > 0 || job.cost != 0.0 || job.model.is_some()) {
-        text.push_str(&footer(job.model.as_deref(), job.tokens.total, job.cost));
+        text.push_str(&footer(job));
         text.push('\n');
     }
     if let Some(session) = &job.opencode_session {
-        if !rendered.contains(&format!("opencode -s {session}")) {
-            text.push_str(&format!("continue in opencode: opencode -s {session}\n"));
+        let open = job.engine.continue_command(session);
+        if !rendered.contains(&open) {
+            text.push_str(&format!("continue in {}: {open}\n", job.engine.name()));
         }
         if job.kind == Kind::Task {
-            text.push_str("resume here: /opencode:rescue --resume\n");
+            text.push_str(match job.engine {
+                Engine::Opencode => "resume here: /opencode:rescue --resume\n",
+                Engine::Codex => "resume here: /opencode:codex --resume\n",
+            });
         }
     }
     text.trim_end().to_owned() + "\n"

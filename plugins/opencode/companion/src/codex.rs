@@ -1,0 +1,1065 @@
+//! The second engine: running `codex exec --json` and turning its events into a [`RunOutcome`].
+//!
+//! `codex exec`, not `codex app-server`: the app server is marked experimental and is one long-lived
+//! process shared by every thread, while a job here is one process that can be timed, killed and
+//! reported on its own. `exec` has everything the companion needs: `resume`, `fork`, and an event when
+//! a command starts and when it ends.
+//!
+//! What the Windows sandbox needs from us (codex-cli 0.180.0, `windows.sandbox = "unelevated"`,
+//! measured on CI; openai/codex issues 67602 and 64271):
+//! - It grants rights on the workspace and on the whole of `TEMP`/`TMP`, file by file. Every run gets a
+//!   small temp directory of its own instead of the shared one ([`TempRoot`]).
+//! - The labels it grants are kept in `cap_sid` and written without a lock, so parallel first commands
+//!   overwrite each other's and lose write access (4 of 10 runs). One command run alone beforehand
+//!   ([`warm_sandbox`]) settles them (0 of 10). The file itself is never touched here.
+//! - Without `windows.sandbox` in the config a write run silently becomes read-only, so the setting is
+//!   passed on every run.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use serde_json::Value;
+
+use crate::opencode::{Progress, RunOutcome, RunSpec, Tokens, ToolCall, REPO_LOCATING_ENV};
+use crate::permissions::Profile;
+
+/// Env var overriding the codex executable (tests point it at a fake).
+pub const CODEX_BIN_ENV: &str = "CODEX_BIN";
+
+/// Model and effort of a run that names none. Always passed explicitly, so a change in the user's
+/// `config.toml` cannot move a run to another model.
+pub const DEFAULT_MODEL: &str = "gpt-6.1-terra";
+pub const DEFAULT_EFFORT: &str = "low";
+
+/// How long one command may run with nothing at all happening before the run is stopped.
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Granting rights on a large workspace for the first time takes minutes; it happens once.
+const WARM_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// How long to wait for the pipes after codex exited or was killed.
+const PIPE_GRACE: Duration = Duration::from_secs(5);
+
+const STDERR_KEEP: usize = 64 * 1024;
+
+const TEMP_VARS: [&str; 3] = ["TMPDIR", "TEMP", "TMP"];
+
+/// What a Codex run needs besides the [`RunSpec`].
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Extra environment for codex and the commands it runs.
+    pub env: BTreeMap<String, String>,
+    pub command_timeout: Duration,
+    /// Images attached to the prompt.
+    pub images: Vec<PathBuf>,
+    /// This workspace's state directory.
+    pub state_dir: PathBuf,
+}
+
+/// codex could not be started because the executable was not found.
+#[derive(Debug)]
+pub struct Missing(pub std::io::Error);
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "codex could not be started: {}", self.0)
+    }
+}
+
+impl std::error::Error for Missing {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+fn spawn_error(e: std::io::Error) -> anyhow::Error {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        Missing(e).into()
+    } else {
+        e.into()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// the executable
+
+/// The codex executable: `$CODEX_BIN`, else `codex` on PATH. On Windows the native `codex.exe`
+/// behind an npm shim is run directly: one process less to kill, and no `cmd.exe` quoting.
+pub fn codex_bin() -> OsString {
+    if let Some(bin) = std::env::var_os(CODEX_BIN_ENV) {
+        return bin;
+    }
+    #[cfg(windows)]
+    if let Some(exe) = std::env::var_os("PATH").and_then(|p| windows_native(&p)) {
+        return exe.into_os_string();
+    }
+    "codex".into()
+}
+
+/// The first codex on a Windows `PATH`: a `codex.exe`, or for npm's `codex.cmd` the native program in
+/// its platform package (nested or hoisted), or the shim itself when that is not found.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn windows_native(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path) {
+        let exe = dir.join("codex.exe");
+        if exe.is_file() {
+            return Some(exe);
+        }
+        let shim = dir.join("codex.cmd");
+        if !shim.is_file() {
+            continue;
+        }
+        let scope = dir.join("node_modules").join("@openai");
+        let nested = scope.join("codex").join("node_modules").join("@openai");
+        for base in [nested, scope] {
+            for (package, triple) in [
+                ("codex-win32-x64", "x86_64-pc-windows-msvc"),
+                ("codex-win32-arm64", "aarch64-pc-windows-msvc"),
+            ] {
+                let exe = base
+                    .join(package)
+                    .join("vendor")
+                    .join(triple)
+                    .join("bin")
+                    .join("codex.exe");
+                if exe.is_file() {
+                    return Some(exe);
+                }
+            }
+        }
+        return Some(shim);
+    }
+    None
+}
+
+/// `0.180.0`, or `None` when codex is missing or does not answer.
+pub fn version() -> Option<String> {
+    let out = crate::process::output_within(
+        Command::new(codex_bin()).arg("--version"),
+        Duration::from_secs(10),
+    )
+    .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    out.status
+        .success()
+        .then(|| text.split_whitespace().last().map(str::to_owned))?
+}
+
+/// How codex is signed in: `ChatGPT`, `API key`, or `None`. Only the kind is kept from the answer,
+/// which may show part of a key.
+pub fn login() -> Option<&'static str> {
+    let out = crate::process::output_within(
+        Command::new(codex_bin()).args(["login", "status"]),
+        Duration::from_secs(10),
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = [out.stdout, out.stderr].concat();
+    let text = String::from_utf8_lossy(&text);
+    Some(if text.contains("ChatGPT") {
+        "ChatGPT"
+    } else {
+        "API key"
+    })
+}
+
+/// `$CODEX_HOME`, else `~/.codex`.
+pub fn home() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CODEX_HOME").filter(|d| !d.is_empty()) {
+        return Some(dir.into());
+    }
+    let user = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(user).map(|d| PathBuf::from(d).join(".codex"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// settings
+
+/// Whether the model is one of the Sol family, used only when a run names it.
+pub fn is_sol(model: &str) -> bool {
+    model
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == "sol")
+}
+
+/// Check one `NAME=VALUE`. The values are stored in plain text, so names that look like credentials
+/// are refused; the variables this module sets itself are refused too.
+pub fn parse_env(text: &str) -> Result<(String, String), String> {
+    let Some((name, value)) = text.split_once('=') else {
+        return Err(format!("invalid variable {text} (expected NAME=VALUE)"));
+    };
+    let valid = name
+        .chars()
+        .enumerate()
+        .all(|(i, c)| c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()));
+    if name.is_empty() || !valid || value.contains(['\0', '\n', '\r']) {
+        return Err(format!("invalid variable name or value for {name}"));
+    }
+    let upper = name.to_ascii_uppercase();
+    if TEMP_VARS.contains(&upper.as_str()) || upper == "CODEX_HOME" {
+        return Err(format!("{name} is set by the plugin and cannot be changed"));
+    }
+    if ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"]
+        .iter()
+        .any(|word| upper.contains(word))
+    {
+        return Err(format!(
+            "{name} looks like a credential and would be stored in plain text; set it in the environment instead"
+        ));
+    }
+    Ok((name.to_owned(), value.to_owned()))
+}
+
+/// The environment of a run, on top of the inherited one: the user's variables, defaults for Go, and
+/// the run's own temp directory. `inherited` tells whether a variable is already set.
+///
+/// The sandbox has no network, and Go waits for a toolchain or module download that cannot finish.
+/// With `GOPROXY=off` it fails at once and still uses everything already downloaded (which
+/// `GOTOOLCHAIN=local` would not). Go's build cache is outside the writable folders, so a write run
+/// gets one in its temp directory.
+fn run_env(
+    opts: &Options,
+    profile: Profile,
+    tmp: &Path,
+    inherited: impl Fn(&str) -> bool,
+) -> BTreeMap<String, OsString> {
+    let mut env: BTreeMap<String, OsString> = opts
+        .env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.into()))
+        .collect();
+    let mut default = |name: &str, value: OsString| {
+        if !inherited(name) {
+            env.entry(name.to_owned()).or_insert(value);
+        }
+    };
+    default("GOPROXY", "off".into());
+    if profile == Profile::Write {
+        default("GOCACHE", tmp.join("go-build").into());
+    }
+    for name in TEMP_VARS {
+        env.insert(name.to_owned(), tmp.into());
+    }
+    env
+}
+
+/// The argv after the executable. The prompt goes to stdin (`-`).
+///
+/// `resume` and `fork` do not take `--sandbox`, so there the same setting goes through `-c`. Never
+/// `danger-full-access`, and never an approval prompt: nobody is there to answer it.
+fn build_args(spec: &RunSpec, images: &[PathBuf], windows: bool) -> Vec<OsString> {
+    let sandbox = match spec.profile {
+        Profile::Write => "workspace-write",
+        Profile::ReadOnly => "read-only",
+    };
+    let mut args: Vec<OsString> = vec!["exec".into()];
+    let mut push = |items: &[&str]| args.extend(items.iter().map(OsString::from));
+    match &spec.session {
+        Some(id) => {
+            push(&[if spec.fork { "fork" } else { "resume" }, id]);
+            push(&["-c", &format!("sandbox_mode=\"{sandbox}\"")]);
+        }
+        None => push(&["--sandbox", sandbox]),
+    }
+    push(&["--json", "--skip-git-repo-check"]);
+    push(&["-m", spec.model.as_deref().unwrap_or(DEFAULT_MODEL)]);
+    let effort = spec.variant.as_deref().unwrap_or(DEFAULT_EFFORT);
+    push(&["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
+    push(&["-c", "approval_policy=\"never\""]);
+    if windows {
+        push(&["-c", WINDOWS_SANDBOX]);
+    }
+    for image in images {
+        let mut arg = OsString::from("--image=");
+        arg.push(image);
+        args.push(arg);
+    }
+    args.push("-".into());
+    args
+}
+
+const WINDOWS_SANDBOX: &str = "windows.sandbox=\"unelevated\"";
+
+// ---------------------------------------------------------------------------------------------
+// the temp directory
+
+/// The workspace's own temp directory for Codex, held for the length of a run.
+///
+/// It stays between runs, because the sandbox labels a folder once and then finds the label. It is
+/// emptied only when no run holds it: each run keeps a shared lock on a file beside the state, and
+/// cleaning needs the exclusive one. The system drops the lock of a process that died.
+#[derive(Debug)]
+pub struct TempRoot {
+    pub path: PathBuf,
+    _lock: std::fs::File,
+}
+
+impl TempRoot {
+    pub fn open(state_dir: &Path) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(state_dir)?;
+        let path = temp_path(state_dir);
+        let lock = open_lock(&state_dir.join("codex-tmp.lock"))?;
+        match lock.try_lock() {
+            Ok(()) => {
+                empty_dir(&path);
+                lock.unlock()?;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        lock.lock_shared()?;
+        create_private(&path, state_dir)
+            .with_context(|| format!("Codex temp directory {}", path.display()))?;
+        Ok(Self { path, _lock: lock })
+    }
+}
+
+/// Windows: inside the workspace's state. Elsewhere: a short path under the system temp directory,
+/// since programs put Unix sockets in `TMPDIR` and a socket path is limited to about 100 bytes.
+fn temp_path(state_dir: &Path) -> PathBuf {
+    if cfg!(windows) {
+        return state_dir.join("codex-tmp");
+    }
+    use sha2::{Digest, Sha256};
+    let hash = hex::encode(Sha256::digest(state_dir.to_string_lossy().as_bytes()));
+    std::env::temp_dir().join(format!("codex-{}", &hash[..12]))
+}
+
+/// Create the directory for this user only. `/tmp` is shared on Linux and the name can be guessed, so
+/// an existing one is used only when it is a real directory with the same owner as our state.
+fn create_private(path: &Path, state_dir: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        match std::fs::DirBuilder::new().mode(0o700).create(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
+        let meta = std::fs::symlink_metadata(path)?;
+        let owner = std::fs::metadata(state_dir)?.uid();
+        anyhow::ensure!(
+            meta.is_dir() && meta.uid() == owner && meta.mode() & 0o022 == 0,
+            "it exists and does not belong to this user"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = state_dir;
+        std::fs::create_dir_all(path)?;
+    }
+    Ok(())
+}
+
+/// Delete what is inside `dir`, not `dir` itself, and never through a link. Best effort: a file still
+/// in use stays until next time.
+fn empty_dir(dir: &Path) {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = std::fs::remove_dir_all(&path);
+        } else if std::fs::remove_file(&path).is_err() {
+            let _ = std::fs::remove_dir(&path);
+        }
+    }
+}
+
+fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+}
+
+// ---------------------------------------------------------------------------------------------
+// running
+
+/// Run one do-nothing command in the write sandbox, alone, so the labels and rights exist before the
+/// model starts commands in parallel. One run at a time on this machine: they all share `cap_sid`.
+/// A codex that cannot do it is left to the real run, which reports what is wrong.
+fn warm_sandbox(
+    dir: &Path,
+    env: &BTreeMap<String, OsString>,
+    on_progress: &mut dyn FnMut(&Progress),
+) -> anyhow::Result<()> {
+    on_progress(&Progress::Preparing(
+        "preparing the Windows sandbox (the first time in a large folder takes minutes)".into(),
+    ));
+    let root = crate::state::data_root();
+    std::fs::create_dir_all(&root)?;
+    let lock = open_lock(&root.join("codex-sandbox.lock"))?;
+    lock.lock()?;
+    let mut cmd = Command::new(codex_bin());
+    cmd.args(["sandbox", "-P", ":workspace", "-c", WINDOWS_SANDBOX, "-C"])
+        .arg(dir)
+        .args(["--", "cmd", "/c", "exit 0"])
+        .current_dir(dir)
+        .envs(env);
+    match crate::process::output_within(&mut cmd, WARM_LIMIT) {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => on_progress(&Progress::Noise(format!(
+            "could not prepare the sandbox in advance: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => anyhow::bail!(
+            "The Windows sandbox was still granting rights on {} after {} minutes, so Codex was not started. \
+             Work in a smaller folder, or use --worktree.",
+            dir.display(),
+            WARM_LIMIT.as_secs() / 60
+        ),
+        Err(e) => return Err(spawn_error(e)),
+    }
+    Ok(())
+}
+
+enum Feed {
+    Line(String),
+    Eof,
+}
+
+enum Stop {
+    Timeout,
+    Hung(String),
+}
+
+/// Run codex to completion, streaming progress. Uses `spec`'s directory, prompt, model, effort,
+/// session, fork, profile, timeout and `strip_repo_env`; the rest is opencode's. Only the process
+/// started here and its descendants are ever stopped.
+pub fn run(
+    spec: &RunSpec,
+    opts: &Options,
+    on_progress: &mut dyn FnMut(&Progress),
+) -> anyhow::Result<RunOutcome> {
+    let tmp = TempRoot::open(&opts.state_dir)?;
+    let env = run_env(opts, spec.profile, &tmp.path, |name| {
+        std::env::var_os(name).is_some()
+    });
+    if cfg!(windows) && spec.profile == Profile::Write {
+        warm_sandbox(&spec.dir, &env, on_progress)?;
+    }
+    let mut cmd = Command::new(codex_bin());
+    cmd.args(build_args(spec, &opts.images, cfg!(windows)))
+        .current_dir(&spec.dir)
+        .envs(&env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if spec.strip_repo_env {
+        for key in REPO_LOCATING_ENV {
+            cmd.env_remove(key);
+        }
+    }
+    crate::process::no_console_window(&mut cmd);
+    let mut child = cmd.spawn().map_err(spawn_error)?;
+    let pid = child.id();
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let prompt = spec.prompt.clone();
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(prompt.as_bytes());
+    });
+    let (tx, rx) = mpsc::channel();
+    let stdout = child.stdout.take().expect("piped stdout");
+    std::thread::spawn(move || {
+        read_lines(stdout, |line| tx.send(Feed::Line(line)).is_ok());
+        let _ = tx.send(Feed::Eof);
+    });
+    let stderr = child.stderr.take().expect("piped stderr");
+    // Shared rather than returned: a process that inherited stderr can hold it open after codex ended.
+    let tail = Arc::new(Mutex::new(String::new()));
+    let writer = Arc::clone(&tail);
+    let stderr_reader = std::thread::spawn(move || {
+        read_lines(stderr, |line| {
+            if !is_noise(&line) {
+                let mut tail = writer.lock().unwrap_or_else(|e| e.into_inner());
+                tail.push_str(&line);
+                tail.push('\n');
+                if tail.len() > STDERR_KEEP {
+                    let cut = tail.len() - STDERR_KEEP;
+                    let cut = (cut..tail.len()).find(|&i| tail.is_char_boundary(i));
+                    tail.drain(..cut.unwrap_or(0));
+                }
+            }
+            true
+        });
+    });
+
+    let started = Instant::now();
+    let mut sink = EventSink::default();
+    let mut last_event = started;
+    let mut stdout_closed = false;
+    let mut exited: Option<Instant> = None;
+    let mut stopped: Option<(Stop, Instant)> = None;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(Feed::Line(line)) => {
+                last_event = Instant::now();
+                if let Some(p) = sink.feed(&line, last_event) {
+                    on_progress(&p);
+                }
+            }
+            Ok(Feed::Eof) => stdout_closed = true,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                stdout_closed = true;
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        if exited.is_none() && child.try_wait().is_ok_and(|s| s.is_some()) {
+            exited = Some(Instant::now());
+        }
+        if exited.is_some_and(|at| stdout_closed || at.elapsed() >= PIPE_GRACE) {
+            break;
+        }
+        match &stopped {
+            Some((_, at)) if at.elapsed() >= PIPE_GRACE => break,
+            Some(_) => {}
+            None => {
+                let stop = if spec.timeout.is_some_and(|t| started.elapsed() >= t) {
+                    Some(Stop::Timeout)
+                } else {
+                    sink.hung_command(last_event, Instant::now(), opts.command_timeout)
+                        .map(|c| Stop::Hung(c.to_owned()))
+                };
+                if let Some(stop) = stop {
+                    crate::process::kill_tree(pid, Duration::ZERO);
+                    stopped = Some((stop, Instant::now()));
+                }
+            }
+        }
+    }
+    if stopped.is_some() {
+        crate::process::kill_tree(pid, Duration::ZERO);
+    }
+    let status = child.wait().ok();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !stderr_reader.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stderr_tail = tail.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let success = status
+        .as_ref()
+        .is_some_and(std::process::ExitStatus::success);
+    let timed_out = matches!(stopped, Some((Stop::Timeout, _)));
+    let error = match stopped.map(|(s, _)| s) {
+        Some(Stop::Hung(command)) => Some(hung_message(
+            &command,
+            opts.command_timeout,
+            cfg!(windows) && spec.profile == Profile::Write,
+        )),
+        Some(Stop::Timeout) => Some("Codex timed out".to_owned()),
+        None => sink
+            .failure(success, &stderr_tail)
+            .or_else(|| {
+                (spec.profile == Profile::Write && became_read_only(&stderr_tail))
+                    .then(|| READ_ONLY_MESSAGE.to_owned())
+            })
+            .map(|message| explain(&message, spec)),
+    };
+    Ok(RunOutcome {
+        session_id: sink.session_id,
+        answer: sink.answer,
+        error,
+        tool_calls: sink.tool_calls,
+        touched_files: sink.touched_files,
+        tokens: sink.tokens,
+        cost: 0.0,
+        steps: sink.steps,
+        exit_code: status.and_then(|s| s.code()),
+        stderr_tail,
+        timed_out,
+    })
+}
+
+/// Lines as bytes, decoded leniently: one that is not UTF-8 must not end the reading.
+fn read_lines(pipe: impl std::io::Read, mut on_line: impl FnMut(String) -> bool) {
+    let mut reader = BufReader::new(pipe);
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        let text = String::from_utf8_lossy(&line);
+        if !on_line(text.trim_end_matches(['\n', '\r']).to_owned()) {
+            return;
+        }
+        line.clear();
+    }
+}
+
+/// stderr lines codex prints on every run of ours.
+fn is_noise(line: &str) -> bool {
+    line.starts_with("Reading prompt from stdin")
+        || (line.starts_with("Warning: -c/--config") && line.contains("deprecated"))
+}
+
+const READ_ONLY_MESSAGE: &str =
+    "Codex was started with write access but ran read-only, so its edits were rejected. \
+     On Windows this happens when its sandbox is turned off or set up differently by policy.";
+
+/// Codex reports a refused edit only on stderr and still exits with 0.
+fn became_read_only(stderr: &str) -> bool {
+    stderr.contains("writing is blocked by read-only sandbox")
+}
+
+fn hung_message(command: &str, limit: Duration, windows_write: bool) -> String {
+    let command: String = crate::secrets::redact(command)
+        .text
+        .chars()
+        .take(200)
+        .collect();
+    let mut text = format!(
+        "A command gave no result for {}s, so this Codex run was stopped (only its own processes): `{command}`. \
+         If it needs longer, raise the limit with --command-timeout <seconds>.",
+        limit.as_secs()
+    );
+    if windows_write {
+        text.push_str(
+            " If it never started, the Windows sandbox may still have been granting rights on the folder.",
+        );
+    }
+    text
+}
+
+/// The error with what to do about it. The model is never changed after a failure, so say which one
+/// failed.
+fn explain(message: &str, spec: &RunSpec) -> String {
+    let lower = message.to_lowercase();
+    let mut text = message.trim().to_owned();
+    if lower.contains("401") || lower.contains("not logged in") {
+        text.push_str(" Sign in with `codex login`.");
+    }
+    text.push_str(&format!(
+        " (model {}, effort {}; not retried with another model)",
+        spec.model.as_deref().unwrap_or(DEFAULT_MODEL),
+        spec.variant.as_deref().unwrap_or(DEFAULT_EFFORT)
+    ));
+    text
+}
+
+// ---------------------------------------------------------------------------------------------
+// events
+
+struct RunningCommand {
+    id: String,
+    command: String,
+    since: Instant,
+}
+
+/// Accumulated state of one run, fed with stdout lines in order.
+#[derive(Default)]
+struct EventSink {
+    session_id: Option<String>,
+    answer: String,
+    tool_calls: Vec<ToolCall>,
+    touched_files: Vec<String>,
+    tokens: Tokens,
+    steps: u32,
+    running: Vec<RunningCommand>,
+    completed: bool,
+    /// From `turn.failed`: the run is over.
+    failed: Option<String>,
+    /// From `error`, which codex also sends before a reconnect that then works.
+    last_error: Option<String>,
+}
+
+impl EventSink {
+    fn feed(&mut self, line: &str, now: Instant) -> Option<Progress> {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return Some(Progress::Noise(line.to_owned()));
+        };
+        let string = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        let item = &v["item"];
+        match v["type"].as_str().unwrap_or_default() {
+            "thread.started" => {
+                let session_id = string(&v["thread_id"]);
+                self.session_id = Some(session_id.clone());
+                Some(Progress::Started { session_id })
+            }
+            "item.started" if item["type"] == "command_execution" => {
+                let command = string(&item["command"]);
+                self.running.push(RunningCommand {
+                    id: string(&item["id"]),
+                    command: command.clone(),
+                    since: now,
+                });
+                Some(Progress::Tool(ToolCall {
+                    tool: "exec".into(),
+                    status: "running".into(),
+                    summary: command,
+                    error: None,
+                }))
+            }
+            "item.completed" => self.item_completed(item),
+            "turn.completed" => {
+                self.completed = true;
+                self.steps += 1;
+                let num = |name: &str| v["usage"][name].as_u64().unwrap_or(0);
+                let (input, cached) = (num("input_tokens"), num("cached_input_tokens"));
+                // Totals of the whole thread so far, not of this turn.
+                self.tokens = Tokens {
+                    total: input + num("output_tokens"),
+                    input: input.saturating_sub(cached),
+                    output: num("output_tokens"),
+                    reasoning: num("reasoning_output_tokens"),
+                    cache_read: cached,
+                    cache_write: num("cache_write_input_tokens"),
+                };
+                Some(Progress::StepFinished {
+                    reason: "stop".into(),
+                    tokens: self.tokens.total,
+                    cost: 0.0,
+                })
+            }
+            "turn.failed" => {
+                let message = string(&v["error"]["message"]);
+                self.failed = Some(message.clone());
+                Some(Progress::Error { message })
+            }
+            "error" => {
+                let message = string(&v["message"]);
+                self.last_error = Some(message.clone());
+                Some(Progress::Error { message })
+            }
+            _ => None,
+        }
+    }
+
+    fn item_completed(&mut self, item: &Value) -> Option<Progress> {
+        let string = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        let status = string(&item["status"]);
+        let call = match item["type"].as_str().unwrap_or_default() {
+            "agent_message" => {
+                self.answer = string(&item["text"]);
+                return Some(Progress::Text {
+                    preview: self.answer.clone(),
+                });
+            }
+            "command_execution" => {
+                self.running.retain(|c| item["id"] != *c.id);
+                let failed = status != "completed" || item["exit_code"].as_i64() != Some(0);
+                let error = failed.then(|| match item["exit_code"].as_i64() {
+                    Some(code) => format!("exit {code}"),
+                    None => status.clone(),
+                });
+                let command = string(&item["command"]);
+                ToolCall {
+                    tool: "exec".into(),
+                    status,
+                    summary: match &error {
+                        Some(e) => format!("({e}) {command}"),
+                        None => format!("(done) {command}"),
+                    },
+                    error,
+                }
+            }
+            "file_change" => {
+                let paths: Vec<String> = item["changes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| string(&c["path"]))
+                    .collect();
+                if status == "completed" {
+                    for path in &paths {
+                        if !self.touched_files.contains(path) {
+                            self.touched_files.push(path.clone());
+                        }
+                    }
+                }
+                ToolCall {
+                    tool: "edit".into(),
+                    error: (status == "failed").then(|| "the edit was not applied".into()),
+                    status,
+                    summary: paths.join(", "),
+                }
+            }
+            // A warning; codex goes on.
+            "error" => {
+                return Some(Progress::Error {
+                    message: string(&item["message"]),
+                })
+            }
+            kind @ ("mcp_tool_call" | "tool_call" | "web_search") => ToolCall {
+                tool: item["tool"].as_str().unwrap_or(kind).to_owned(),
+                status,
+                summary: string(&item["query"]),
+                error: None,
+            },
+            _ => return None,
+        };
+        self.tool_calls.push(call.clone());
+        Some(Progress::Tool(call))
+    }
+
+    /// The oldest running command, once it has run for `limit` and nothing else happened for as long.
+    /// While other events arrive the model is still working and can deal with the command itself.
+    fn hung_command(&self, last_event: Instant, now: Instant, limit: Duration) -> Option<&str> {
+        let oldest = self.running.first()?;
+        let quiet_since = oldest.since.max(last_event);
+        (now.saturating_duration_since(quiet_since) >= limit).then_some(oldest.command.as_str())
+    }
+
+    /// Why the run failed, or `None` when it completed with an answer.
+    fn failure(&self, exit_ok: bool, stderr: &str) -> Option<String> {
+        if exit_ok && self.completed && self.failed.is_none() {
+            return self
+                .answer
+                .trim()
+                .is_empty()
+                .then(|| "Codex finished without an answer".to_owned());
+        }
+        self.failed
+            .clone()
+            .or_else(|| self.last_error.clone())
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| crate::opencode::brief_stderr(stderr))
+            .or_else(|| Some("Codex ended before it finished the task".to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(profile: Profile) -> RunSpec {
+        RunSpec {
+            dir: PathBuf::from("/w"),
+            prompt: "p".into(),
+            model: Some(DEFAULT_MODEL.into()),
+            variant: Some(DEFAULT_EFFORT.into()),
+            agent: None,
+            session: None,
+            title: None,
+            profile,
+            pure: false,
+            timeout: None,
+            strip_repo_env: false,
+            archived: false,
+            fork: false,
+        }
+    }
+
+    fn args(spec: &RunSpec, windows: bool) -> Vec<String> {
+        build_args(spec, &[], windows)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn feed(sink: &mut EventSink, event: Value) -> Option<Progress> {
+        sink.feed(&event.to_string(), Instant::now())
+    }
+
+    #[test]
+    fn every_run_names_model_effort_and_sandbox() {
+        let write = args(&spec(Profile::Write), true).join(" ");
+        assert!(write.starts_with("exec --sandbox workspace-write --json"));
+        assert!(write.contains("-m gpt-6.1-terra -c model_reasoning_effort=\"low\""));
+        assert!(write.contains("-c windows.sandbox=\"unelevated\""));
+        assert!(write.contains("-c approval_policy=\"never\""));
+        assert!(write.ends_with(" -"));
+        assert!(!write.contains("danger"));
+        let read = args(&spec(Profile::ReadOnly), false).join(" ");
+        assert!(read.contains("--sandbox read-only"));
+        assert!(!read.contains("windows.sandbox"));
+    }
+
+    #[test]
+    fn resume_and_fork_set_the_sandbox_through_config() {
+        let mut spec = spec(Profile::Write);
+        spec.session = Some("abc".into());
+        let resumed = args(&spec, false).join(" ");
+        assert!(resumed.starts_with("exec resume abc -c sandbox_mode=\"workspace-write\""));
+        assert!(!resumed.contains("--sandbox"));
+        spec.fork = true;
+        assert!(args(&spec, false).join(" ").starts_with("exec fork abc"));
+    }
+
+    #[test]
+    fn environment_has_our_temp_and_go_defaults() {
+        let mut opts = Options {
+            env: BTreeMap::from([("GOTOOLCHAIN".into(), "go1.26.0".into())]),
+            command_timeout: COMMAND_TIMEOUT,
+            images: vec![],
+            state_dir: PathBuf::new(),
+        };
+        let tmp = Path::new("own");
+        let env = run_env(&opts, Profile::Write, tmp, |_| false);
+        for name in TEMP_VARS {
+            assert_eq!(env[name], "own");
+        }
+        assert_eq!(env["GOTOOLCHAIN"], "go1.26.0");
+        assert_eq!(env["GOPROXY"], "off");
+        assert_eq!(env["GOCACHE"], tmp.join("go-build"));
+        // The user's own settings win, wherever they come from.
+        opts.env.insert("GOPROXY".into(), "direct".into());
+        let env = run_env(&opts, Profile::Write, tmp, |name| name == "GOCACHE");
+        assert_eq!(env["GOPROXY"], "direct");
+        assert!(!env.contains_key("GOCACHE"));
+        assert!(!run_env(&opts, Profile::ReadOnly, tmp, |_| false).contains_key("GOCACHE"));
+    }
+
+    #[test]
+    fn variables_are_checked() {
+        assert_eq!(parse_env("A_1=x=y"), Ok(("A_1".into(), "x=y".into())));
+        assert_eq!(parse_env("EMPTY="), Ok(("EMPTY".into(), String::new())));
+        for bad in ["NOVALUE", "=x", "1A=x", "A B=x", "temp=x", "TMPDIR=x"] {
+            assert!(parse_env(bad).is_err(), "{bad}");
+        }
+        assert!(parse_env("CODEX_HOME=x").is_err());
+        let refused = parse_env("OPENAI_API_KEY=value").unwrap_err();
+        assert!(!refused.contains("value"), "{refused}");
+    }
+
+    #[test]
+    fn sol_is_recognised_as_a_word() {
+        assert!(is_sol("gpt-6.1-sol") && is_sol("GPT-6.1-Sol"));
+        assert!(!is_sol("gpt-6.1-terra") && !is_sol("solar-1"));
+    }
+
+    #[test]
+    fn temp_is_kept_while_used_and_emptied_when_idle() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let first = TempRoot::open(state.path()).expect("first");
+        assert_ne!(first.path, std::env::temp_dir());
+        let file = first.path.join("in-use");
+        std::fs::create_dir(first.path.join("sub")).expect("mkdir");
+        std::fs::write(&file, "x").expect("write");
+        let second = TempRoot::open(state.path()).expect("second");
+        assert_eq!(first.path, second.path);
+        assert!(file.exists(), "cleaned under a running job");
+        drop(first);
+        drop(TempRoot::open(state.path()).expect("third"));
+        assert!(file.exists(), "the second run still holds it");
+        drop(second);
+        let last = TempRoot::open(state.path()).expect("last");
+        assert_eq!(std::fs::read_dir(&last.path).expect("dir").count(), 0);
+        let path = last.path.clone();
+        drop(last);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_does_not_follow_a_planted_link() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let victim = tempfile::tempdir().expect("tempdir");
+        std::fs::write(victim.path().join("keep"), "x").expect("write");
+        let path = temp_path(state.path());
+        std::os::unix::fs::symlink(victim.path(), &path).expect("symlink");
+        assert!(TempRoot::open(state.path()).is_err());
+        assert!(victim.path().join("keep").exists());
+        std::fs::remove_file(path).expect("unlink");
+    }
+
+    #[test]
+    fn events_become_an_outcome() {
+        let mut sink = EventSink::default();
+        feed(
+            &mut sink,
+            serde_json::json!({"type":"thread.started","thread_id":"t1"}),
+        );
+        feed(
+            &mut sink,
+            serde_json::json!({"type":"item.completed","item":{"id":"1","type":"agent_message","text":"working"}}),
+        );
+        feed(
+            &mut sink,
+            serde_json::json!({"type":"item.completed","item":{"id":"2","type":"file_change","status":"completed","changes":[{"path":"привет.txt","kind":"add"}]}}),
+        );
+        feed(
+            &mut sink,
+            serde_json::json!({"type":"item.completed","item":{"id":"3","type":"agent_message","text":"готово"}}),
+        );
+        assert!(sink.failure(true, "").is_some(), "the turn has not ended");
+        feed(
+            &mut sink,
+            serde_json::json!({"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":5}}),
+        );
+        assert_eq!(sink.session_id.as_deref(), Some("t1"));
+        assert_eq!(sink.answer, "готово");
+        assert_eq!(sink.touched_files, ["привет.txt"]);
+        assert_eq!((sink.tokens.total, sink.tokens.input), (105, 60));
+        assert_eq!(sink.failure(true, ""), None);
+    }
+
+    #[test]
+    fn an_error_before_a_reconnect_does_not_fail_the_run() {
+        let mut sink = EventSink::default();
+        feed(
+            &mut sink,
+            serde_json::json!({"type":"error","message":"Reconnecting... 1/5"}),
+        );
+        assert_eq!(
+            sink.failure(false, "").as_deref(),
+            Some("Reconnecting... 1/5")
+        );
+        feed(
+            &mut sink,
+            serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":"ok"}}),
+        );
+        feed(&mut sink, serde_json::json!({"type":"turn.completed"}));
+        assert_eq!(sink.failure(true, ""), None);
+        feed(
+            &mut sink,
+            serde_json::json!({"type":"turn.failed","error":{"message":"quota"}}),
+        );
+        assert_eq!(sink.failure(true, "").as_deref(), Some("quota"));
+    }
+
+    #[test]
+    fn a_command_hangs_only_when_nothing_else_happens() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let limit = Duration::from_secs(10);
+        let mut sink = EventSink::default();
+        let started = |id: &str| {
+            serde_json::json!({"type":"item.started","item":{"id":id,"type":"command_execution","command":format!("cmd {id}")}})
+                .to_string()
+        };
+        assert_eq!(sink.hung_command(start, at(99), limit), None);
+        sink.feed(&started("a"), start);
+        sink.feed(&started("b"), at(5));
+        assert_eq!(sink.hung_command(at(5), at(14), limit), None);
+        assert_eq!(sink.hung_command(at(5), at(15), limit), Some("cmd a"));
+        let done = serde_json::json!({"type":"item.completed","item":{"id":"a","type":"command_execution","command":"cmd a","status":"completed","exit_code":0}});
+        sink.feed(&done.to_string(), at(15));
+        assert_eq!(sink.hung_command(at(15), at(25), limit), Some("cmd b"));
+    }
+
+    #[test]
+    fn failures_name_the_model_and_the_way_out() {
+        let text = explain("401 Unauthorized", &spec(Profile::Write));
+        assert!(text.contains("codex login") && text.contains("gpt-6.1-terra, effort low"));
+        let text = hung_message("go test ./...", Duration::from_secs(600), true);
+        assert!(text.contains("go test") && text.contains("600s") && text.contains("Windows"));
+        assert!(became_read_only(
+            "ERROR error=patch rejected: writing is blocked by read-only sandbox; rejected"
+        ));
+    }
+
+    #[test]
+    fn windows_path_lookup() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let npm = root.path().join("npm");
+        let native = npm.join("node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin");
+        std::fs::create_dir_all(&native).expect("mkdir");
+        std::fs::write(npm.join("codex.cmd"), "").expect("write");
+        let path = std::env::join_paths([root.path(), npm.as_path()]).expect("path");
+        assert_eq!(windows_native(&path), Some(npm.join("codex.cmd")));
+        std::fs::write(native.join("codex.exe"), "").expect("write");
+        let found = windows_native(&path).expect("native");
+        assert!(found.ends_with("codex.exe"), "{found:?}");
+    }
+}

@@ -3,6 +3,7 @@
 //! The contract is DESIGN.md at the repository root. Module map:
 //! - [`args`]: raw `$ARGUMENTS` splitting and flag parsing
 //! - [`opencode`]: building and running `opencode run --format json`, parsing its JSONL events
+//! - [`codex`]: the second engine, `codex exec --json`, and what its Windows sandbox needs
 //! - [`permissions`]: read-only / write permission profiles passed via `OPENCODE_CONFIG_CONTENT`
 //! - [`process`]: process groups, detached workers, killing trees, liveness
 //! - [`secrets`]: redaction of credentials before anything is sent to a model
@@ -15,6 +16,7 @@
 
 pub mod args;
 pub mod cli;
+pub mod codex;
 pub mod git;
 pub mod hook;
 pub mod jobs;

@@ -116,10 +116,10 @@ pub fn discard(repo: &Path, info: &WorktreeInfo) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// After the run: `git add -A` + commit `opencode: <summary>` if anything changed (identity falls back
+/// After the run: `git add -A` + commit `<engine>: <summary>` if anything changed (identity falls back
 /// to `opencode-companion <noreply@localhost>` when git has none); returns `git diff --stat` of that commit
 /// (empty string when nothing changed).
-pub fn commit(info: &WorktreeInfo, summary: &str) -> anyhow::Result<String> {
+pub fn commit(info: &WorktreeInfo, engine: &str, summary: &str) -> anyhow::Result<String> {
     let repo = &info.path;
     crate::git::git(repo, &["add", "-A"])?;
     if crate::git::git(repo, &["diff", "--cached", "--name-only"])?
@@ -129,7 +129,7 @@ pub fn commit(info: &WorktreeInfo, summary: &str) -> anyhow::Result<String> {
         return Ok(String::new());
     }
     let mut args = identity_args(repo);
-    let message = format!("opencode: {summary}");
+    let message = format!("{engine}: {summary}");
     args.extend(["commit", "--no-verify", "-m", &message]);
     crate::git::git(repo, &args)?;
     crate::git::git(repo, &["diff", "--stat", "HEAD^", "HEAD"])
@@ -146,7 +146,7 @@ pub fn instructions(repo: &Path, info: &WorktreeInfo, diff_stat: &str) -> String
     let take = if info.snapshot {
         format!(
             "The branch starts from a snapshot of your uncommitted changes.\n\
-             Apply opencode's edits to your working tree: `git -C {r} diff --binary {base} {b} | git -C {r} apply`"
+             Apply only the task's edits to your working tree: `git -C {r} diff --binary {base} {b} | git -C {r} apply`"
         )
     } else {
         format!("Merge: `git -C {r} merge {b}`\nCherry-pick: `git -C {r} cherry-pick {b}`")
@@ -188,8 +188,8 @@ mod tests {
         let info = create(&repo, &tmp.path().join("state"), "job1")?;
         assert!(!info.snapshot, "a clean tree starts from HEAD");
         std::fs::write(info.path.join("a"), "two")?;
-        assert!(commit(&info, "change")?.contains("a"));
-        assert!(commit(&info, "empty")?.is_empty());
+        assert!(commit(&info, "opencode", "change")?.contains("a"));
+        assert!(commit(&info, "opencode", "empty")?.is_empty());
         let text = instructions(&repo, &info, "stat");
         assert!(text.contains("opencode/job1") && text.contains("merge"));
         Ok(())
@@ -218,7 +218,7 @@ mod tests {
             "index and files of the repo are untouched"
         );
         std::fs::write(info.path.join("a"), "dirty fixed")?;
-        commit(&info, "fix")?;
+        commit(&info, "codex", "fix")?;
         // Applying the diff from the snapshot brings only opencode's edit.
         let patch = crate::git::git(&repo, &["diff", "--binary", &info.base, &info.branch])?;
         assert!(patch.contains("+dirty fixed") && !patch.contains("untracked"));

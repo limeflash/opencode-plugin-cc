@@ -23,6 +23,19 @@ pub struct Config {
     /// Run read-only jobs with `--pure` (no external opencode plugins).
     pub pure_readonly: bool,
     pub models_cache: Option<ModelsCache>,
+    pub codex: CodexPrefs,
+}
+
+/// Defaults for Codex runs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CodexPrefs {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Extra environment for Codex and its commands.
+    pub env: BTreeMap<String, String>,
+    /// Seconds a command may give no result.
+    pub command_timeout: Option<u64>,
 }
 
 impl Default for Config {
@@ -34,6 +47,7 @@ impl Default for Config {
             aliases: BTreeMap::new(),
             pure_readonly: true,
             models_cache: None,
+            codex: CodexPrefs::default(),
         }
     }
 }
@@ -81,6 +95,7 @@ pub struct Prefs {
     pub gate_model: Option<String>,
     pub aliases: BTreeMap<String, String>,
     pub models_cache: Option<ModelsCache>,
+    pub codex: CodexPrefs,
 }
 
 impl Prefs {
@@ -90,6 +105,7 @@ impl Prefs {
             gate_model: config.gate_model.take(),
             aliases: std::mem::take(&mut config.aliases),
             models_cache: config.models_cache.take(),
+            codex: std::mem::take(&mut config.codex),
         }
     }
     fn apply_to(self, config: &mut Config) {
@@ -97,12 +113,13 @@ impl Prefs {
         config.gate_model = self.gate_model;
         config.aliases = self.aliases;
         config.models_cache = self.models_cache;
+        config.codex = self.codex;
     }
 }
 
 /// Apply to `current` (the user-wide file as it is now) only what changed from `before` to `after`
 /// (what this writer read and what it wants), so another workspace's concurrent edits survive.
-/// Aliases merge per name.
+/// Aliases and Codex variables merge per name.
 fn merge_prefs(mut current: Prefs, before: &Prefs, after: Prefs) -> Prefs {
     if after.default_model != before.default_model {
         current.default_model = after.default_model;
@@ -110,20 +127,38 @@ fn merge_prefs(mut current: Prefs, before: &Prefs, after: Prefs) -> Prefs {
     if after.gate_model != before.gate_model {
         current.gate_model = after.gate_model;
     }
-    for name in before.aliases.keys() {
-        if !after.aliases.contains_key(name) {
-            current.aliases.remove(name);
-        }
+    merge_map(&mut current.aliases, &before.aliases, after.aliases);
+    merge_map(&mut current.codex.env, &before.codex.env, after.codex.env);
+    if after.codex.model != before.codex.model {
+        current.codex.model = after.codex.model;
     }
-    for (name, target) in after.aliases {
-        if before.aliases.get(&name) != Some(&target) {
-            current.aliases.insert(name, target);
-        }
+    if after.codex.effort != before.codex.effort {
+        current.codex.effort = after.codex.effort;
+    }
+    if after.codex.command_timeout != before.codex.command_timeout {
+        current.codex.command_timeout = after.codex.command_timeout;
     }
     if after.models_cache != before.models_cache {
         current.models_cache = after.models_cache;
     }
     current
+}
+
+fn merge_map(
+    current: &mut BTreeMap<String, String>,
+    before: &BTreeMap<String, String>,
+    after: BTreeMap<String, String>,
+) {
+    for name in before.keys() {
+        if !after.contains_key(name) {
+            current.remove(name);
+        }
+    }
+    for (name, value) in after {
+        if before.get(&name) != Some(&value) {
+            current.insert(name, value);
+        }
+    }
 }
 
 /// `$CLAUDE_PLUGIN_DATA`, fallback `<tmp>/opencode-companion`.

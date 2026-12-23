@@ -215,6 +215,7 @@ pub fn repair_prompt(error: &str) -> String {
 /// Footer facts shown under every rendered result.
 #[derive(Debug, Clone, Default)]
 pub struct RunFacts {
+    pub engine: crate::jobs::Engine,
     pub model: Option<String>,
     pub tokens: u64,
     pub cost: f64,
@@ -222,12 +223,13 @@ pub struct RunFacts {
     pub redaction_notice: Option<String>,
 }
 
-/// Markdown: `## opencode <label> — <target>`, verdict, summary, findings sorted by severity then
+/// Markdown: `## <engine> <label> — <target>`, verdict, summary, findings sorted by severity then
 /// confidence desc (`### [HIGH] title — path:start-end (confidence 0.80)`, body, `Recommendation: …`),
 /// next steps, footer (`model · 12.3k tokens · $0.0040 · session ses_… · continue: opencode -s ses_…`).
 pub fn render(label: &str, target: &str, out: &ReviewOutput, facts: &RunFacts) -> String {
     let mut text = format!(
-        "## opencode {label} — {target}\n\n**Verdict:** {}\n\n{}\n\n",
+        "## {} {label} — {target}\n\n**Verdict:** {}\n\n{}\n\n",
+        facts.engine.name(),
         out.verdict,
         out.summary.trim()
     );
@@ -291,7 +293,8 @@ pub fn render_unparsed(
     facts: &RunFacts,
 ) -> String {
     format!(
-        "## opencode {label} — {target}\n\nCould not parse review: {error}\n\n{raw}\n\n{}",
+        "## {} {label} — {target}\n\nCould not parse review: {error}\n\n{raw}\n\n{}",
+        facts.engine.name(),
         footer(facts)
     )
 }
@@ -325,7 +328,7 @@ fn footer(f: &RunFacts) -> String {
     }
     if let Some(s) = &f.opencode_session {
         parts.push(format!("session {s}"));
-        parts.push(format!("continue: opencode -s {s}"));
+        parts.push(format!("continue: {}", f.engine.continue_command(s)));
     }
     if let Some(s) = &f.redaction_notice {
         parts.push(s.clone());
@@ -398,6 +401,7 @@ mod tests {
     fn render_orders_by_severity_then_confidence() {
         let out = parse(OK).expect("valid");
         let facts = RunFacts {
+            engine: crate::jobs::Engine::Opencode,
             model: Some("opencode/big-pickle".into()),
             tokens: 12_345,
             cost: 0.004,

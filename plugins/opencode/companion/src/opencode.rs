@@ -102,6 +102,8 @@ pub enum Progress {
     ProviderRetry {
         message: String,
     },
+    /// Work before the engine itself starts.
+    Preparing(String),
     /// A stdout line that was not a JSON event.
     Noise(String),
 }
@@ -120,7 +122,7 @@ impl Progress {
             Self::ProviderRetry { message } => {
                 format!("model provider error, opencode is retrying: {message}")
             }
-            Self::Noise(line) => line.clone(),
+            Self::Preparing(line) | Self::Noise(line) => line.clone(),
         }
     }
 }
@@ -306,7 +308,7 @@ const STDERR_BRIEF_BYTES: usize = 2048;
 
 /// The trimmed end of `stderr`, at most [`STDERR_BRIEF_BYTES`] and cut at a line start where one is
 /// near, prefixed with "…" when cut; `None` when blank.
-fn brief_stderr(stderr: &str) -> Option<String> {
+pub(crate) fn brief_stderr(stderr: &str) -> Option<String> {
     let text = stderr.trim();
     if text.is_empty() {
         return None;

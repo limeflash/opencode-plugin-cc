@@ -24,6 +24,13 @@ path = "tests/support/fake_opencode.rs"
 test = false
 doc = false
 
+# The same for the Codex CLI.
+[[bin]]
+name = "fake-codex"
+path = "tests/support/fake_codex.rs"
+test = false
+doc = false
+
 [dependencies]
 anyhow = "1"
 hex = "0.4"

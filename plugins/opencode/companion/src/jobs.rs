@@ -1,5 +1,6 @@
 //! Job records, ids, liveness, background workers and cancellation.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,42 @@ pub enum Kind {
     AdversarialReview,
     Task,
     StopGate,
+    Image,
+}
+
+/// The CLI that does the work. Records from before Codex support have none and mean opencode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    #[default]
+    Opencode,
+    Codex,
+}
+
+impl Engine {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "opencode" => Some(Self::Opencode),
+            "codex" => Some(Self::Codex),
+            _ => None,
+        }
+    }
+
+    /// As typed after `--engine` and used in titles.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Opencode => "opencode",
+            Self::Codex => "codex",
+        }
+    }
+
+    /// The command that opens `session` in the engine's own interface.
+    pub fn continue_command(self, session: &str) -> String {
+        match self {
+            Self::Opencode => format!("opencode -s {session}"),
+            Self::Codex => format!("codex resume {session}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +74,7 @@ impl Status {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct TaskRequest {
+    pub engine: Engine,
     pub cwd: PathBuf,
     pub prompt: String,
     pub model: Option<String>,
@@ -44,7 +82,7 @@ pub struct TaskRequest {
     pub agent: Option<String>,
     pub write: bool,
     pub worktree: bool,
-    /// opencode session to continue.
+    /// Session (Codex: thread) to continue.
     pub session: Option<String>,
     /// Continue a fork of `session` instead of the session itself.
     pub fork: bool,
@@ -53,6 +91,14 @@ pub struct TaskRequest {
     pub scope: Option<String>,
     pub focus: Option<String>,
     pub redact: bool,
+    // Codex only
+    pub env: BTreeMap<String, String>,
+    /// Seconds a command may give no result (`--command-timeout`).
+    pub command_timeout: Option<u64>,
+    /// Image jobs: pictures to work from, and where the result goes.
+    pub images: Vec<PathBuf>,
+    pub out: Option<PathBuf>,
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -82,9 +128,15 @@ pub struct Job {
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
+    pub engine: Engine,
+    /// The engine's session: an opencode session or a Codex thread.
+    #[serde(default)]
     pub opencode_session: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// Reasoning effort of a Codex run, which always names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default)]
     pub write: bool,
     /// Worktree path and branch for `task --worktree`.
@@ -159,6 +211,7 @@ impl Job {
             Kind::AdversarialReview => "adversarial-review",
             Kind::Task => "task",
             Kind::StopGate => "stop-gate",
+            Kind::Image => "image",
         };
         Self {
             id: new_id(prefix),
@@ -175,8 +228,10 @@ impl Job {
             phase: None,
             workspace: workspace.to_path_buf(),
             session_id: std::env::var(crate::SESSION_ID_ENV).ok(),
+            engine: Engine::default(),
             opencode_session: None,
             model: None,
+            effort: None,
             write: false,
             worktree: None,
             pid: None,
@@ -360,10 +415,11 @@ pub fn cancel(store: &Store, job: &Job) -> anyhow::Result<Job> {
     }
 }
 
-/// Latest finished `task` of the current session with an opencode session id.
-/// Error if a task of this session is still active.
-pub fn resume_candidate(jobs: &[Job]) -> anyhow::Result<Option<Job>> {
-    let jobs = for_current_session(jobs.to_vec());
+/// Latest finished `task` of the current session with a session id of this engine.
+/// Error if a task of this session and engine is still active.
+pub fn resume_candidate(jobs: &[Job], engine: Engine) -> anyhow::Result<Option<Job>> {
+    let mut jobs = for_current_session(jobs.to_vec());
+    jobs.retain(|j| j.engine == engine);
     anyhow::ensure!(
         !jobs
             .iter()

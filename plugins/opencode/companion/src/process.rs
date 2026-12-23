@@ -244,9 +244,23 @@ fn group_members(table: &str, pgid: u32) -> Vec<u32> {
             let pid: u32 = parts.next()?.parse().ok()?;
             let group: u32 = parts.next()?.parse().ok()?;
             let command = parts.collect::<Vec<_>>().join(" ");
-            (group == pgid && pid != std::process::id() && is_our_program(&command)).then_some(pid)
+            (group == pgid
+                && pid != std::process::id()
+                && (is_our_program(&command) || is_our_codex_run(&command)))
+            .then_some(pid)
         })
         .collect()
+}
+
+/// A `codex exec` with the flags [`crate::codex`] passes. Only meaningful for a member of a dead
+/// worker's process group: on its own it says nothing about who started that Codex.
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn is_our_codex_run(command: &str) -> bool {
+    let mut words = command.split_whitespace();
+    let program = words.next().unwrap_or("");
+    program.rsplit('/').next() == Some("codex")
+        && words.next() == Some("exec")
+        && command.contains("--json --skip-git-repo-check -m ")
 }
 
 /// `pid` followed by all its descendants (from one `ps` snapshot), never including our own pid.
@@ -429,8 +443,12 @@ mod tests {
         let table = " 10  10 /usr/local/bin/opencode run --format json\n\
                      11  10 /usr/bin/vim opencode.txt\n\
                      12  99 opencode run\n\
-                     13  10 opencode-companion task-worker --job-id x\n";
-        assert_eq!(super::group_members(table, 10), [10, 13]);
+                     13  10 opencode-companion task-worker --job-id x\n\
+                     14  10 /opt/codex exec --sandbox read-only --json --skip-git-repo-check -m x\n\
+                     15  10 codex\n\
+                     16  10 codex exec --json hello\n\
+                     17  99 codex exec --json --skip-git-repo-check -m x\n";
+        assert_eq!(super::group_members(table, 10), [10, 13, 14]);
     }
 
     #[test]
