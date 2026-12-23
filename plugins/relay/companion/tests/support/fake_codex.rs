@@ -23,6 +23,17 @@ fn main() {
         // The command a hung run left running, or somebody else's Codex.
         Some("sleep") => return std::thread::sleep(Duration::from_secs(60)),
         Some("sandbox") => return log(&args, ""),
+        Some("mcp") if mode == "mcp-broken" => {
+            eprintln!("Error: invalid configuration");
+            std::process::exit(1);
+        }
+        Some("mcp") => {
+            return println!(
+                "{}",
+                json!([{"name": "notes", "enabled": true,
+                    "transport": {"type": "stdio", "command": "n", "env": {"NOTES_KEY": "hidden"}}}])
+            );
+        }
         _ => {}
     }
     let mut prompt = String::new();

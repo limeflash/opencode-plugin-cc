@@ -65,6 +65,10 @@ pub struct Options {
     /// Extra environment for codex and the commands it runs.
     pub env: BTreeMap<String, String>,
     pub command_timeout: Duration,
+    /// Folders a write run may change besides its own, checked by [`check_add_dir`].
+    pub add_dirs: Vec<PathBuf>,
+    /// Start none of the user's MCP servers.
+    pub no_mcp: bool,
     /// Images attached to the prompt.
     pub images: Vec<PathBuf>,
     /// This workspace's state directory.
@@ -228,6 +232,103 @@ pub fn parse_env(text: &str) -> Result<(String, String), String> {
     Ok((name.to_owned(), value.to_owned()))
 }
 
+/// The folder of an `--add-dir`, resolved, or why it is refused. A folder that holds the shared temp
+/// directory would bring back the slow granting of rights that [`TempRoot`] avoids, and Codex's own
+/// folder (sign-in, `cap_sid`) or the plugin's data must not be writable from the sandbox.
+pub fn check_add_dir(dir: &Path) -> Result<PathBuf, String> {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if !dir.is_dir() {
+        return Err(format!("--add-dir: folder not found: {}", dir.display()));
+    }
+    let dir = real(dir);
+    let home = home().map(|h| real(&h));
+    if let Some(what) = protected(
+        &dir,
+        &real(&std::env::temp_dir()),
+        home.as_deref(),
+        &real(&crate::state::data_root()),
+    ) {
+        return Err(format!(
+            "--add-dir {} would give Codex {what}; name a smaller folder",
+            dir.display()
+        ));
+    }
+    let text = dir
+        .to_str()
+        .ok_or_else(|| format!("--add-dir: not a Unicode path: {}", dir.display()))?;
+    // Windows: Codex compares and labels plain paths, not the `\\?\C:\…` form canonicalize gives.
+    Ok(match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => dir,
+    })
+}
+
+fn protected(dir: &Path, temp: &Path, home: Option<&Path>, data: &Path) -> Option<&'static str> {
+    if temp.starts_with(dir) {
+        Some("the shared temp directory")
+    } else if home.is_some_and(|home| home.starts_with(dir) || dir.starts_with(home)) {
+        Some("its own settings and sign-in")
+    } else if data.starts_with(dir) {
+        Some("the plugin's data")
+    } else {
+        None
+    }
+}
+
+/// A string as TOML, which reads JSON's escapes.
+fn toml_string(text: &str) -> String {
+    Value::from(text).to_string()
+}
+
+fn writable_roots(dirs: &[PathBuf]) -> String {
+    let dirs: Vec<String> = dirs
+        .iter()
+        .map(|d| toml_string(&d.to_string_lossy()))
+        .collect();
+    format!(
+        "sandbox_workspace_write.writable_roots=[{}]",
+        dirs.join(",")
+    )
+}
+
+/// The settings that switch off every server in the output of `codex mcp list --json`.
+///
+/// Codex has no single switch. `mcp_servers={}` changes nothing, because tables are merged, and
+/// `enabled=false` alone is an error for a server that a Codex plugin brings, since the entry then has
+/// no transport. So each entry gets one of its own kind, which a disabled server never uses. One
+/// table for all, because a name with a dot cannot be written in the key of a `-c`.
+fn mcp_off(list: &str) -> Option<String> {
+    let servers: Vec<Value> = serde_json::from_str(list).ok()?;
+    let mut entries = Vec::new();
+    for server in &servers {
+        let name = toml_string(server["name"].as_str()?);
+        let transport = match server["transport"]["type"].as_str()? {
+            "stdio" => "command=\"off\"",
+            _ => "url=\"http://127.0.0.1:9\"",
+        };
+        if server["enabled"] != false {
+            entries.push(format!("{name}={{{transport},enabled=false}}"));
+        }
+    }
+    Some(format!("mcp_servers={{{}}}", entries.join(",")))
+}
+
+/// [`mcp_off`] for a run in `dir`, whose project may configure servers too. A run that was asked for no
+/// servers must not start with them: they work outside the sandbox. The list can hold keys, so it is
+/// never shown.
+fn no_mcp_setting(dir: &Path, env: &BTreeMap<String, OsString>) -> anyhow::Result<String> {
+    let mut cmd = Command::new(codex_bin());
+    cmd.args(["mcp", "list", "--json"])
+        .current_dir(dir)
+        .envs(env);
+    let out = match crate::process::output_within(&mut cmd, Duration::from_secs(30)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(spawn_error(e)),
+        other => other.ok().filter(|out| out.status.success()),
+    };
+    out.and_then(|out| mcp_off(&String::from_utf8_lossy(&out.stdout)))
+        .context("Codex did not list its MCP servers, so --no-mcp could not switch them off and Codex was not started. Check `codex mcp list`.")
+}
+
 /// The environment of a run, on top of the inherited one: the user's variables, defaults for Go, and
 /// the run's own temp directory. `inherited` tells whether a variable is already set.
 ///
@@ -264,8 +365,14 @@ fn run_env(
 /// The argv after the executable. The prompt goes to stdin (`-`).
 ///
 /// `resume` and `fork` do not take `--sandbox`, so there the same setting goes through `-c`. Never
-/// `danger-full-access`, and never an approval prompt: nobody is there to answer it.
-fn build_args(spec: &RunSpec, images: &[PathBuf], windows: bool) -> Vec<OsString> {
+/// `danger-full-access`, and never an approval prompt: nobody is there to answer it. The same goes for
+/// `--add-dir`, which `resume` lacks. `mcp_off` is the setting [`mcp_off`] made.
+fn build_args(
+    spec: &RunSpec,
+    opts: &Options,
+    mcp_off: Option<&str>,
+    windows: bool,
+) -> Vec<OsString> {
     let sandbox = match spec.profile {
         Profile::Write => "workspace-write",
         Profile::ReadOnly => "read-only",
@@ -287,7 +394,14 @@ fn build_args(spec: &RunSpec, images: &[PathBuf], windows: bool) -> Vec<OsString
     if windows {
         push(&["-c", WINDOWS_SANDBOX]);
     }
-    for image in images {
+    if spec.profile == Profile::Write && !opts.add_dirs.is_empty() {
+        push(&["-c", &writable_roots(&opts.add_dirs)]);
+    }
+    if let Some(setting) = mcp_off {
+        // `apps` are the connectors of the ChatGPT account, which the list does not have.
+        push(&["-c", setting, "-c", "features.apps=false"]);
+    }
+    for image in &opts.images {
         let mut arg = OsString::from("--image=");
         arg.push(image);
         args.push(arg);
@@ -463,8 +577,12 @@ fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
 /// Run one do-nothing command in the write sandbox, alone, so the labels and rights exist before the
 /// model starts commands in parallel. One run at a time on this machine: they all share `cap_sid`.
 /// A codex that cannot do it is left to the real run, which reports what is wrong.
+///
+/// With `add_dirs` the command has to run under the same settings as the real run, because the
+/// `:workspace` profile ignores `writable_roots` and would leave those folders without rights.
 fn warm_sandbox(
     dir: &Path,
+    add_dirs: &[PathBuf],
     env: &BTreeMap<String, OsString>,
     on_progress: &mut dyn FnMut(&Progress),
 ) -> anyhow::Result<()> {
@@ -476,9 +594,14 @@ fn warm_sandbox(
     let lock = open_lock(&root.join("codex-sandbox.lock"))?;
     lock.lock()?;
     let mut cmd = Command::new(codex_bin());
-    cmd.args(["sandbox", "-P", ":workspace", "-c", WINDOWS_SANDBOX, "-C"])
-        .arg(dir)
-        .args(["--", "cmd", "/c", "exit 0"])
+    cmd.arg("sandbox");
+    if add_dirs.is_empty() {
+        cmd.args(["-P", ":workspace"]).arg("-C").arg(dir);
+    } else {
+        cmd.args(["-c", "sandbox_mode=\"workspace-write\"", "-c"])
+            .arg(writable_roots(add_dirs));
+    }
+    cmd.args(["-c", WINDOWS_SANDBOX, "--", "cmd", "/c", "exit 0"])
         .current_dir(dir)
         .envs(env);
     match crate::process::output_within(&mut cmd, WARM_LIMIT) {
@@ -554,10 +677,14 @@ pub fn run(
         std::env::var_os(name).is_some()
     });
     if cfg!(windows) && spec.profile == Profile::Write {
-        warm_sandbox(&spec.dir, &env, on_progress)?;
+        warm_sandbox(&spec.dir, &opts.add_dirs, &env, on_progress)?;
     }
+    let mcp_off = opts
+        .no_mcp
+        .then(|| no_mcp_setting(&spec.dir, &env))
+        .transpose()?;
     let mut cmd = launcher()?;
-    cmd.args(build_args(spec, &opts.images, cfg!(windows)))
+    cmd.args(build_args(spec, opts, mcp_off.as_deref(), cfg!(windows)))
         .current_dir(&spec.dir)
         .envs(&env)
         .stdin(Stdio::piped())
@@ -961,8 +1088,28 @@ mod tests {
         }
     }
 
+    fn options() -> Options {
+        Options {
+            env: BTreeMap::new(),
+            command_timeout: COMMAND_TIMEOUT,
+            add_dirs: vec![],
+            no_mcp: false,
+            images: vec![],
+            state_dir: PathBuf::new(),
+        }
+    }
+
     fn args(spec: &RunSpec, windows: bool) -> Vec<String> {
-        build_args(spec, &[], windows)
+        args_with(spec, &options(), None, windows)
+    }
+
+    fn args_with(
+        spec: &RunSpec,
+        opts: &Options,
+        mcp_off: Option<&str>,
+        windows: bool,
+    ) -> Vec<String> {
+        build_args(spec, opts, mcp_off, windows)
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
@@ -998,12 +1145,68 @@ mod tests {
     }
 
     #[test]
+    fn extra_folders_are_for_write_runs_new_or_resumed() {
+        let opts = Options {
+            add_dirs: vec![r"C:\my libs".into(), "/б".into()],
+            ..options()
+        };
+        let setting = r#"sandbox_workspace_write.writable_roots=["C:\\my libs","/б"]"#.to_owned();
+        let mut spec = spec(Profile::Write);
+        assert!(args_with(&spec, &opts, None, true).contains(&setting));
+        spec.session = Some("abc".into());
+        assert!(args_with(&spec, &opts, None, true).contains(&setting));
+        spec.profile = Profile::ReadOnly;
+        assert!(!args_with(&spec, &opts, None, true).contains(&setting));
+    }
+
+    #[test]
+    fn a_folder_with_temp_sign_in_or_our_data_is_refused() {
+        let check = |dir: &str| {
+            protected(
+                Path::new(dir),
+                Path::new("/u/me/tmp"),
+                Some(Path::new("/u/me/.codex")),
+                Path::new("/u/me/.claude/data"),
+            )
+        };
+        for bad in [
+            "/",
+            "/u/me",
+            "/u/me/tmp",
+            "/u/me/.codex",
+            "/u/me/.codex/sessions",
+            "/u/me/.claude",
+        ] {
+            assert!(check(bad).is_some(), "{bad}");
+        }
+        for good in ["/u/me/lib", "/u/me/tmp/one", "/u/me/.codex-old"] {
+            assert_eq!(check(good), None, "{good}");
+        }
+    }
+
+    #[test]
+    fn every_enabled_mcp_server_is_switched_off() {
+        let list = r#"[{"name":"a.b","enabled":true,"transport":{"type":"stdio","command":"x","env":{"K":"hidden"}}},
+            {"name":"web","enabled":true,"transport":{"type":"streamable_http","url":"https://x"}},
+            {"name":"old","enabled":false,"transport":{"type":"stdio","command":"x"}}]"#;
+        let setting = mcp_off(list).expect("list");
+        assert_eq!(
+            setting,
+            r#"mcp_servers={"a.b"={command="off",enabled=false},"web"={url="http://127.0.0.1:9",enabled=false}}"#
+        );
+        assert_eq!(mcp_off("[]").as_deref(), Some("mcp_servers={}"));
+        for unknown in ["", "{}", r#"[{"name":"a"}]"#] {
+            assert_eq!(mcp_off(unknown), None, "{unknown}");
+        }
+        let run = args_with(&spec(Profile::Write), &options(), Some(&setting), false);
+        assert!(run.contains(&setting) && run.contains(&"features.apps=false".to_owned()));
+    }
+
+    #[test]
     fn environment_has_our_temp_and_go_defaults() {
         let mut opts = Options {
             env: BTreeMap::from([("GOTOOLCHAIN".into(), "go1.26.0".into())]),
-            command_timeout: COMMAND_TIMEOUT,
-            images: vec![],
-            state_dir: PathBuf::new(),
+            ..options()
         };
         let tmp = Path::new("own");
         let env = run_env(&opts, Profile::Write, tmp, |_| false);

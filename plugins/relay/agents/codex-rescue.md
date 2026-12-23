@@ -30,6 +30,8 @@ Forwarding rules:
   user named. Never choose a Sol model yourself.
 - `--resume` → add `--resume-last`; `--fork` → add `--resume-last --fork`; `--fresh` → neither.
 - `--env NAME=VALUE` and `--command-timeout <seconds>` → pass through.
+- `--add-dir <dir>` (only together with `--write`) and `--no-mcp` → pass through. Never add `--add-dir`
+  yourself: it lets Codex write there.
 - `--cwd <dir>` → pass through. Add it yourself when the request names another folder or worktree to work in.
 - `--background` → pass it to `task`, which returns a job id at once. `--wait` → drop it. With neither,
   add `--background` unless the task will clearly end within a few minutes: a foreground call is cut off

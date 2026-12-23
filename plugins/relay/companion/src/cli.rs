@@ -44,7 +44,7 @@ fn usage_for(sub: &str) -> &'static str {
         "ask" => "ask [--engine opencode|codex] [--model M] [--effort E] [--file PATH]... [--no-redact] [--json] [--cwd DIR] <prompt>",
         "review" => "review [--engine opencode|codex] [--base REF] [--scope auto|working-tree|branch] [--model M] [--effort E] [--background] [--fail-on-findings] [--no-redact] [--json] [--cwd DIR]",
         "adversarial-review" => "adversarial-review [--engine opencode|codex] [--base REF] [--scope auto|working-tree|branch] [--model M] [--effort E] [--background] [--fail-on-findings] [--no-redact] [--json] [--cwd DIR] [focus text...]",
-        "task" => "task [--engine opencode|codex] [--write] [--worktree] [--resume-last|--resume|--session ID|--fresh] [--fork] [--model M] [--effort E] [--agent A] [--env NAME=VALUE]... [--command-timeout SECS] [--background] [--prompt-file F|-] [--no-redact] [--json] [--cwd DIR] [prompt...]",
+        "task" => "task [--engine opencode|codex] [--write] [--worktree] [--resume-last|--resume|--session ID|--fresh] [--fork] [--model M] [--effort E] [--agent A] [--env NAME=VALUE]... [--command-timeout SECS] [--add-dir DIR]... [--no-mcp] [--background] [--prompt-file F|-] [--no-redact] [--json] [--cwd DIR] [prompt...]",
         "task-worker" => "task-worker --job-id ID [--cwd DIR]",
         "task-resume-candidate" => "task-resume-candidate [--engine opencode|codex] [--cwd DIR]",
         "image" => "image [--out FILE] [--force] [--image FILE]... [--model M] [--effort E] [--background] [--no-redact] [--json] [--cwd DIR] <what to draw>",
@@ -102,7 +102,7 @@ fn spec_for(sub: &str) -> Spec {
                 "prompt-file",
                 "command-timeout",
             ],
-            multi: &["env"],
+            multi: &["env", "add-dir"],
             flags: &[
                 "json",
                 "write",
@@ -114,6 +114,7 @@ fn spec_for(sub: &str) -> Spec {
                 "background",
                 "wait",
                 "no-redact",
+                "no-mcp",
             ],
             short: &[('C', "cwd"), ('m', "model")],
             free_text_after_first_positional: true,
@@ -642,6 +643,8 @@ fn run_engine(
             .command_timeout
             .or(prefs.command_timeout)
             .map_or(codex::COMMAND_TIMEOUT, Duration::from_secs),
+        add_dirs: req.add_dirs.clone(),
+        no_mcp: req.no_mcp,
         images: images.to_vec(),
         state_dir: t.store.dir.clone(),
     };
@@ -1084,8 +1087,17 @@ fn cmd_task(rest: &[OsString]) -> Result<i32> {
     if engine == Engine::Codex && p.value("agent").is_some() {
         return usage("--agent is for opencode only");
     }
-    if engine == Engine::Opencode && (!env.is_empty() || command_timeout.is_some()) {
-        return usage("--env and --command-timeout need --engine codex");
+    let no_mcp = p.flag("no-mcp");
+    let mut add_dirs = Vec::new();
+    for dir in p.all("add-dir") {
+        add_dirs.push(codex::check_add_dir(&c.cwd.join(dir)).map_err(UsageError)?);
+    }
+    let codex_only = !env.is_empty() || command_timeout.is_some() || no_mcp || !add_dirs.is_empty();
+    if engine == Engine::Opencode && codex_only {
+        return usage("--env, --command-timeout, --add-dir and --no-mcp need --engine codex");
+    }
+    if !write && !add_dirs.is_empty() {
+        return usage("--add-dir requires --write");
     }
     if p.flag("fork") && !resume && p.value("session").is_none() {
         return usage("--fork needs --resume-last, --resume or --session");
@@ -1138,6 +1150,8 @@ fn cmd_task(rest: &[OsString]) -> Result<i32> {
         engine,
         env,
         command_timeout,
+        add_dirs,
+        no_mcp,
         cwd: c.cwd.clone(),
         prompt: prompt.clone(),
         model: p.value("model").map(str::to_owned),

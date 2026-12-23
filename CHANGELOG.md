@@ -21,6 +21,7 @@ new name; the README says how to move.
   commands start in parallel (they lost write access otherwise), and always passes `windows.sandbox`.
 - A Codex command that gives no result for 10 minutes stops the run and is named in the error.
 - `--env`, `--command-timeout` and the matching `/relay:setup --codex-…` settings.
+- `--add-dir` opens another folder to a Codex write task, `--no-mcp` runs it without MCP servers.
 - `/relay:image`: pictures from ChatGPT's image generation through Codex's sign-in.
 
 ### Changed

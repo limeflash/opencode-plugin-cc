@@ -158,6 +158,71 @@ fn a_write_task_is_explicit_and_keeps_the_shared_temp_out() {
 }
 
 #[test]
+fn another_folder_and_no_mcp_reach_the_run() {
+    let env = Env::new();
+    let extra = tempfile::tempdir().expect("tempdir");
+    let dir = extra.path().join("общая");
+    std::fs::create_dir(&dir).expect("mkdir");
+    let dir = dir.to_str().expect("path");
+    let task = |more: &[&str], mode: &str| {
+        let mut args = vec!["task", "--engine", "codex"];
+        args.extend(more);
+        args.push("x");
+        env.run(&args, mode)
+    };
+    let o = task(&["--write", "--add-dir", dir, "--no-mcp"], "");
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let log = env.log();
+    let run = log
+        .lines()
+        .find(|l| l.starts_with("--- exec"))
+        .expect("run");
+    let roots = "sandbox_workspace_write.writable_roots=[\"";
+    assert!(run.contains(roots) && run.contains("общая\"]"), "{run}");
+    assert!(
+        run.contains(r#"mcp_servers={"notes"={command="off",enabled=false}}"#),
+        "{run}"
+    );
+    assert!(!run.contains(r"\\?\"), "{run}");
+    if cfg!(windows) {
+        let warm = log.lines().next().expect("first call");
+        assert!(warm.starts_with("--- sandbox"), "{warm}");
+        assert!(warm.contains(roots), "prepared with the folder: {warm}");
+    }
+
+    // Without the flags nothing of the user's setup is touched.
+    let before = env.log().len();
+    assert_eq!(task(&[], "").code, 0);
+    let plain = &env.log()[before..];
+    assert!(!plain.contains("mcp_servers") && !plain.contains("writable_roots"));
+
+    // Asked for no servers, a run does not start with them.
+    let before = env.log().len();
+    let o = task(&["--no-mcp"], "mcp-broken");
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.contains("could not switch them off"),
+        "{}",
+        o.stderr
+    );
+    assert!(!env.log()[before..].contains("--- exec"));
+
+    let shared = env.shared_temp();
+    let shared = shared.to_str().expect("path");
+    for (args, why) in [
+        (vec!["--add-dir", dir], "requires --write"),
+        (vec!["--write", "--add-dir", "nowhere"], "folder not found"),
+        (vec!["--write", "--add-dir", shared], "shared temp"),
+    ] {
+        let o = task(&args, "");
+        assert_eq!(o.code, 2, "{}", o.stderr);
+        assert!(o.stderr.contains(why), "{}", o.stderr);
+    }
+    let o = env.run(&["task", "--no-mcp", "x"], "");
+    assert!(o.stderr.contains("need --engine codex"), "{}", o.stderr);
+}
+
+#[test]
 fn a_hung_command_stops_only_our_own_processes() {
     let env = Env::new();
     // Somebody else's Codex: same program, not started by the companion.
