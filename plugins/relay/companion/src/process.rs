@@ -508,7 +508,7 @@ mod tests {
     #[test]
     fn our_programs_by_name() {
         assert!(is_our_program("/usr/local/bin/opencode run --format json"));
-        assert!(is_our_program("OpenCode-Companion.exe"));
+        assert!(is_our_program("Relay-Companion.exe"));
         assert!(!is_our_program("C:\\Windows\\notepad.exe"));
         // Mentioning opencode in the arguments does not make a program ours (a reused pid).
         assert!(!is_our_program("vim /src/opencode-plugin-cc/README.md"));
@@ -546,10 +546,10 @@ mod tests {
     #[test]
     fn tasklist_rows_match_the_pid_column_only() {
         let rows = "\"System Idle Process\",\"0\",\"Services\",\"0\",\"8 K\"\r\n\
-                    \"OpenCode-Companion.exe\",\"1234\",\"Console\",\"1\",\"5,678 K\"\r\n";
+                    \"Relay-Companion.exe\",\"1234\",\"Console\",\"1\",\"5,678 K\"\r\n";
         assert_eq!(
             tasklist_image(rows, 1234).as_deref(),
-            Some("OpenCode-Companion.exe")
+            Some("Relay-Companion.exe")
         );
         assert_eq!(
             tasklist_image(rows, 0).as_deref(),
