@@ -246,7 +246,8 @@ proptest! {
             .enumerate()
             .map(|(i, c)| if (upper >> i) & 1 == 1 { c.to_ascii_uppercase() } else { c })
             .collect();
-        prop_assert!(codex::parse_env(&format!("{name}={value}")).is_err());
+        let text = format!("{name}={value}");
+        prop_assert!(codex::parse_env(&text).is_err());
     }
 
     #[test]

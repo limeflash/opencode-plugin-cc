@@ -397,10 +397,8 @@ fn mentions_us(text: &str) -> bool {
     let own = std::env::current_exe()
         .ok()
         .and_then(|p| Some(p.file_stem()?.to_string_lossy().to_lowercase()));
-    ["relay-companion", "opencode"]
-        .into_iter()
-        .chain(own.as_deref())
-        .any(|name| text.contains(name))
+    let names = ["relay-companion", "opencode"];
+    names.iter().any(|name| text.contains(name)) || own.is_some_and(|own| text.contains(&own))
 }
 
 enum Program {
