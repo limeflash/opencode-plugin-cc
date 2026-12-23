@@ -1,10 +1,10 @@
 {
-  "name": "limeflash-opencode",
-  "interface": { "displayName": "opencode (limeflash)" },
+  "name": "limeflash",
+  "interface": { "displayName": "relay (limeflash)" },
   "plugins": [
     {
-      "name": "opencode",
-      "source": { "source": "local", "path": "./plugins/opencode" },
+      "name": "relay",
+      "source": { "source": "local", "path": "./plugins/relay" },
       "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
       "category": "Developer Tools"
     }

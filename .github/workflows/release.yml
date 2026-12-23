@@ -1,7 +1,7 @@
 name: Release
 
 # Push a tag vX.Y.Z (matching plugin.json) to build the companion for every platform and publish
-# opencode-companion-<target>.tar.gz + .sha256 — the assets scripts/companion downloads and verifies.
+# relay-companion-<target>.tar.gz + .sha256 — the assets scripts/companion downloads and verifies.
 # To (re)build an existing tag with this workflow, run it by hand with that tag.
 on:
   push:
@@ -31,7 +31,7 @@ jobs:
           persist-credentials: false
       - name: tag matches plugin version
         run: |
-          v=$(python3 -c 'import json;print(json.load(open("plugins/opencode/.claude-plugin/plugin.json"))["version"])')
+          v=$(python3 -c 'import json;print(json.load(open("plugins/relay/.claude-plugin/plugin.json"))["version"])')
           test "v$v" = "$TAG"
 
   build:
@@ -60,29 +60,29 @@ jobs:
         run: pip3 install ziglang && cargo install --locked cargo-zigbuild
       - name: build
         shell: bash
-        working-directory: plugins/opencode/companion
+        working-directory: plugins/relay/companion
         run: |
           for target in $(echo "${{ matrix.targets }}" | tr ',' ' '); do
             if [ "${{ matrix.zig }}" = "true" ]; then
-              cargo zigbuild --release --locked --target "$target" --bin opencode-companion
+              cargo zigbuild --release --locked --target "$target" --bin relay-companion
             else
-              cargo build --release --locked --target "$target" --bin opencode-companion
+              cargo build --release --locked --target "$target" --bin relay-companion
             fi
           done
       - name: package
         shell: bash
         run: |
           for target in $(echo "${{ matrix.targets }}" | tr ',' ' '); do
-            exe=opencode-companion
-            case "$target" in *windows*) exe=opencode-companion.exe ;; esac
-            asset=opencode-companion-$target.tar.gz
-            tar -C "plugins/opencode/companion/target/$target/release" -czf "$asset" "$exe"
+            exe=relay-companion
+            case "$target" in *windows*) exe=relay-companion.exe ;; esac
+            asset=relay-companion-$target.tar.gz
+            tar -C "plugins/relay/companion/target/$target/release" -czf "$asset" "$exe"
             if command -v sha256sum >/dev/null; then sha256sum "$asset" > "$asset.sha256"; else shasum -a 256 "$asset" > "$asset.sha256"; fi
           done
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
-          path: opencode-companion-*
+          path: relay-companion-*
 
   publish:
     needs: build
@@ -95,7 +95,7 @@ jobs:
           ref: ${{ env.TAG }}
       - name: tag matches plugin version
         run: |
-          v=$(python3 -c 'import json;print(json.load(open("plugins/opencode/.claude-plugin/plugin.json"))["version"])')
+          v=$(python3 -c 'import json;print(json.load(open("plugins/relay/.claude-plugin/plugin.json"))["version"])')
           test "v$v" = "$TAG"
       - uses: actions/download-artifact@v8
         with:
@@ -114,7 +114,7 @@ jobs:
             found { print }
           ' CHANGELOG.md > notes.md
           test -s notes.md
-          printf '\n---\n\nInstall: `/plugin marketplace add limeflash/opencode-plugin-cc`, then `/plugin install opencode@limeflash-opencode`.\n' >> notes.md
+          printf '\n---\n\nInstall: `/plugin marketplace add limeflash/relay-cc`, then `/plugin install relay@limeflash`.\n' >> notes.md
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.TAG }}

@@ -1,7 +1,7 @@
-# opencode-plugin-cc v0.2 — design
+# relay — design
 
 A Claude Code plugin that drives the **opencode** CLI (`anomalyco/opencode`), at parity with
-`openai/codex-plugin-cc` and beyond it. The runtime is one Rust binary, `opencode-companion`;
+`openai/codex-plugin-cc` and beyond it, and the Codex CLI as a second engine (section 11). The runtime is one Rust binary, `relay-companion`;
 the plugin's slash commands, subagent, skills and hooks all call it.
 
 Everything marked *verified* below was checked live against opencode 1.19.6 and its source. opencode 2.x
@@ -40,10 +40,10 @@ Everything marked *verified* below was checked live against opencode 1.19.6 and 
 ## 2. Layout
 
 ```
-plugins/opencode/                  what Claude Code installs (nothing above it is shipped)
+plugins/relay/                  what Claude Code installs (nothing above it is shipped)
   .claude-plugin/plugin.json
   commands/*.md                    slash commands (thin: call the launcher)
-  agents/opencode-rescue.md        forwarding subagent
+  agents/*-rescue.md               forwarding subagents, one per engine
   skills/…                         runtime contract, result handling, prompting guide
   hooks/hooks.json                 SessionStart / SessionEnd / Stop
   prompts/*.md                     review, adversarial-review, stop-gate templates
@@ -53,7 +53,7 @@ plugins/opencode/                  what Claude Code installs (nothing above it i
     Cargo.toml  src/…  tests/…
 ```
 
-## 3. The binary: `opencode-companion <subcommand> [args]`
+## 3. The binary: `relay-companion <subcommand> [args]`
 
 Argument handling: slash commands pass `"$ARGUMENTS"` as ONE argv element. If argv after the
 subcommand is exactly one element, split it shell-style (`shlex`); otherwise use argv as is.
@@ -108,7 +108,7 @@ parse, replace it).
   throwaway primary agent with a random name per run (`occ-ro-<8 hex>`) and select it with
   `--agent <name>`:
   ```json
-  {"agent":{"occ-ro-1a2b3c4d":{"mode":"primary","description":"opencode-companion read-only",
+  {"agent":{"occ-ro-1a2b3c4d":{"mode":"primary","description":"relay-companion read-only",
     "permission":{"*":"deny","read":"allow","grep":"allow","glob":"allow","list":"allow",
       "external_directory":"deny"}}}}
   ```
@@ -169,7 +169,7 @@ pass through `cmd.exe`.
 
 stdout is read as bytes (a line that is not UTF-8 is converted lossily, not fatal); when it closes,
 the run is still timed until opencode exits. Foreground progress is echoed to stderr only when it is a
-terminal (or `OPENCODE_COMPANION_PROGRESS=1`): Claude Code reads stderr into its context.
+terminal (or `RELAY_COMPANION_PROGRESS=1`): Claude Code reads stderr into its context.
 
 Reader threads feed stdout lines and parsed stderr provider errors into one channel; the calling
 thread consumes it and feeds each stdout line to `EventSink`:
@@ -236,13 +236,14 @@ then footer `tokens 12.3k · $0.004 · session ses_… · continue: opencode -s 
 ## 7. Jobs and state (`state.rs`, `jobs.rs`)
 
 State dir: `$CLAUDE_PLUGIN_DATA/state/<slug>-<sha256(realpath(workspace))[..16]>/`, fallback
-`<tmp>/opencode-companion/…`. Workspace root = `git rev-parse --show-toplevel` or cwd.
+`<tmp>/relay-companion/…`. Workspace root = `git rev-parse --show-toplevel` or cwd.
 `state.json` = `{version:1, config:{…}, jobs:[JobSummary]}`; `jobs/<id>.json` full record; `jobs/<id>.log`.
 
 Model preferences (`default_model`, `gate_model`, `aliases`, `models_cache`) are the user's, not the
 workspace's: they live in `$CLAUDE_PLUGIN_DATA/config.json` (own lock `config.lock`, always taken after
 a workspace lock) and are overlaid onto `config` by `Store::load`. A write changes only the preferences
-`f` changed, so concurrent edits from other workspaces survive. A workspace `state.json` from before the
+`f` changed, so concurrent edits from other workspaces survive. While that file does not exist, the one
+of the plugin's former name (`../opencode-limeflash-opencode/config.json`) is read instead. A workspace `state.json` from before the
 split still supplies them until the user-wide file exists, and migrates on its first write.
 `stop_review_gate` and `pure_readonly` stay per workspace. Listing order is newest *created* first; a
 dead worker's `completed_at` is its last write, not the time the sweep noticed.
@@ -252,7 +253,7 @@ dead worker's `completed_at` is its last write, not the time the sweep noticed.
 
 Job record: id (`<kind>-<base36 time>-<6 random>`), kind (`ask|review|adversarial-review|task|stop-gate`),
 title, summary (first 96 chars), status (`queued|running|completed|failed|cancelled`), phase,
-session_id (Claude, from `OPENCODE_COMPANION_SESSION_ID`), opencode_session, model, write, worktree,
+session_id (Claude, from `RELAY_COMPANION_SESSION_ID`), opencode_session, model, write, worktree,
 pid, log_file, created/started/updated/completed (RFC3339), tokens, cost, touched_files,
 error, request (for workers), result {rendered, raw, parsed?}. Keep newest 50; prune deletes files of
 dropped jobs.
@@ -275,7 +276,7 @@ mentions opencode or the companion's own file name), SIGTERM its tree, wait 3 s,
 jobs of the current Claude session (all with `--all`), plus review-gate on/off. With id: full detail
 + last 20 log lines. `--wait`: poll every 1 s until terminal or timeout (default 240 s).
 `result`: rendered result + touched files + `continue in opencode: opencode -s <id>` +
-`resume here: /opencode:rescue --resume`.
+`resume here: /relay:opencode --resume`.
 
 Resume: `--resume-last`/`--resume` picks the newest finished `task` of this Claude session with an
 opencode_session (refuse if a task is still running); `--session ID` explicit.
@@ -286,16 +287,16 @@ Requires git and `--write`. The base is a snapshot of the working tree, so openc
 user sees: in a scratch index (`GIT_INDEX_FILE`) `read-tree HEAD`, `add -A` (honours `.gitignore`),
 `write-tree`; if that equals `HEAD^{tree}` the base is `HEAD`, else `commit-tree` on top of `HEAD` (no
 parent on an unborn branch). The user's index, files and refs are untouched. Then
-`git worktree add -b opencode/<job-id> <state>/worktrees/<job-id> <base>`, run opencode there, and
+`git worktree add -b relay/<job-id> <state>/worktrees/<job-id> <base>`, run opencode there, and
 report the branch, the `--stat`, and how to take it: from a snapshot
-`git diff --binary <base> opencode/<job-id> | git apply` (only the task's edits); from a clean `HEAD`
+`git diff --binary <base> relay/<job-id> | git apply` (only the task's edits); from a clean `HEAD`
 also `merge` / `cherry-pick`; and `worktree remove --force` + `branch -D` to drop it. When opencode
 changed nothing, the worktree and branch are removed automatically. Changes are auto-committed in the worktree branch
 (`git add -A && git commit -m "<engine>: <summary>"`) so they survive worktree removal.
 
 ## 9. Hooks (`hook.rs`)
 
-- `session-start`: append `export OPENCODE_COMPANION_SESSION_ID=…` (and `CLAUDE_PLUGIN_DATA`) to
+- `session-start`: append `export RELAY_COMPANION_SESSION_ID=…` (and `CLAUDE_PLUGIN_DATA`) to
   `$CLAUDE_ENV_FILE`, shell-quoted. Never fail the session: errors → stderr, exit 0.
 - `session-end`: cancel this session's running jobs (process trees), keep finished ones (results stay
   readable). Exit 0 always.
@@ -338,7 +339,7 @@ Verified with codex-cli 0.180.0 (Windows on CI, `windows.sandbox = "unelevated"`
 - Without `windows.sandbox` a `workspace-write` run is read-only, again with exit 0. The setting is
   passed on every run, and a write run whose edits were refused for that reason fails.
 - Commands print in the code page of the console Codex runs in. A hidden console has the OEM one, where
-  Cyrillic output turns into `?`. So Codex is started by `opencode-companion codex-host <codex> …`, which
+  Cyrillic output turns into `?`. So Codex is started by `relay-companion codex-host <codex> …`, which
   sets its own hidden console to UTF-8 first (`chcp 65001`).
 - `exec resume` and `exec fork` have no `--sandbox`; `-c sandbox_mode="…"` does the same.
 - `turn.completed` counts the whole thread, so a resumed run's total includes the earlier ones.

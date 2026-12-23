@@ -6,25 +6,25 @@ Thanks for helping. Issues and pull requests are welcome.
 
 | Path | What it is |
 |---|---|
-| `plugins/opencode/commands/` | slash commands (thin: they call the companion) |
-| `plugins/opencode/agents/` | the `opencode-rescue` forwarding subagent |
-| `plugins/opencode/skills/` | guidance Claude loads when using the plugin |
-| `plugins/opencode/prompts/`, `schemas/` | review prompts and the review-output schema |
-| `plugins/opencode/hooks/hooks.json` | SessionStart / SessionEnd / Stop hooks |
-| `plugins/opencode/scripts/companion` | POSIX launcher: finds, downloads or builds the binary |
-| `plugins/opencode/companion/` | the Rust companion (all the logic) |
+| `plugins/relay/commands/` | slash commands (thin: they call the companion) |
+| `plugins/relay/agents/` | the forwarding subagents, one per engine |
+| `plugins/relay/skills/` | guidance Claude loads when using the plugin |
+| `plugins/relay/prompts/`, `schemas/` | review prompts and the review-output schema |
+| `plugins/relay/hooks/hooks.json` | SessionStart / SessionEnd / Stop hooks |
+| `plugins/relay/scripts/companion` | POSIX launcher: finds, downloads or builds the binary |
+| `plugins/relay/companion/` | the Rust companion (all the logic) |
 | `DESIGN.md` | the specification, including verified opencode behaviour |
 
 ## Working on the companion
 
 ```bash
-cd plugins/opencode/companion
+cd plugins/relay/companion
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-The crate is its own Cargo workspace, `Cargo.lock` included: Claude Code installs only `plugins/opencode`,
+The crate is its own Cargo workspace, `Cargo.lock` included: Claude Code installs only `plugins/relay`,
 and the launcher's build from source needs the lock file there.
 
 - No `unsafe` (`unsafe_code = "forbid"`), no `unwrap()` outside tests, no new dependency without a reason.
@@ -38,11 +38,11 @@ and the launcher's build from source needs the lock file there.
 To try a local build inside Claude Code, point the launcher at it:
 
 ```bash
-cargo build --release --manifest-path plugins/opencode/companion/Cargo.toml --bin opencode-companion
+cargo build --release --manifest-path plugins/relay/companion/Cargo.toml --bin relay-companion
 ```
 
 ```bash
-export OPENCODE_COMPANION_BIN="$PWD/plugins/opencode/companion/target/release/opencode-companion"
+export RELAY_COMPANION_BIN="$PWD/plugins/relay/companion/target/release/relay-companion"
 ```
 
 ## Pull requests

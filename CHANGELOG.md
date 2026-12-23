@@ -1,23 +1,31 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-23
+
+### Changed: the plugin is now called `relay`
+
+It drives more than opencode now, so `opencode-plugin-cc` became `relay-cc`. Install it once under the
+new name; the README says how to move.
+
+- `/opencode:rescue` is `/relay:opencode`; every other `/opencode:<name>` is `/relay:<name>`.
+- The default model, gate model and aliases of the old installation are used until you change them.
+- Isolated worktrees are on branches `relay/<job-id>`.
+- `RELAY_COMPANION_BIN` and `RELAY_COMPANION_PROGRESS` replace `OPENCODE_COMPANION_…`; the old names work.
 
 ### Added
 
-- Codex CLI as a second engine: `/opencode:codex` for tasks, `--engine codex` for `ask`, `review` and
+- Codex CLI as a second engine: `/relay:codex` for tasks, `--engine codex` for `ask`, `review` and
   `adversarial-review`. It shares jobs, status, results, cancelling, resume, fork and worktrees with
   opencode, whose behaviour is unchanged.
 - On Windows a Codex run no longer hands the shared `TEMP` to the sandbox, prepares the sandbox before
   commands start in parallel (they lost write access otherwise), and always passes `windows.sandbox`.
 - A Codex command that gives no result for 10 minutes stops the run and is named in the error.
-- `--env`, `--command-timeout` and the matching `/opencode:setup --codex-…` settings.
-- `/opencode:image`: pictures from ChatGPT's image generation through Codex's sign-in. After updating,
-  run `/reload-plugins` in open sessions: an older version does not know this kind of job and starts a
-  new job list for the repository (the old one is kept beside it as a `.corrupt` file).
+- `--env`, `--command-timeout` and the matching `/relay:setup --codex-…` settings.
+- `/relay:image`: pictures from ChatGPT's image generation through Codex's sign-in.
 
 ### Changed
 
-- A "Model unavailable" error now says what to do: pick a model from `/opencode:models`, or declare it in opencode's config.
+- A "Model unavailable" error now says what to do: pick a model from `/relay:models`, or declare it in opencode's config.
 
 ## 0.2.5 — 2026-12-21
 

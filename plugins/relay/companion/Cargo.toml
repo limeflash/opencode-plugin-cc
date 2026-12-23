@@ -1,0 +1,60 @@
+[package]
+name = "relay-companion"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Runtime behind the relay plugin for Claude Code: runs opencode or Codex read-only or with writes, tracks jobs, reviews diffs."
+license = "MIT"
+repository = "https://github.com/limeflash/relay-cc"
+publish = false
+
+[lib]
+name = "relay_companion"
+path = "src/lib.rs"
+
+[[bin]]
+name = "relay-companion"
+path = "src/main.rs"
+
+# Test double for the opencode CLI used by the integration tests on every platform. Not shipped:
+# release builds and the launcher build `--bin relay-companion` only.
+[[bin]]
+name = "fake-opencode"
+path = "tests/support/fake_opencode.rs"
+test = false
+doc = false
+
+# The same for the Codex CLI.
+[[bin]]
+name = "fake-codex"
+path = "tests/support/fake_codex.rs"
+test = false
+doc = false
+
+[dependencies]
+anyhow = "1"
+hex = "0.4"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", default-features = false, features = ["signal", "process"] }
+
+# The crate is its own workspace, with Cargo.lock beside it: Claude Code installs only plugins/relay,
+# and the launcher's fallback build must stay locked and optimised there too.
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "warn"
+unwrap_used = "warn"
