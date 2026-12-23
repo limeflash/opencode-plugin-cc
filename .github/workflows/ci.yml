@@ -77,8 +77,10 @@ jobs:
         run: |
           cargo build --quiet --locked --example echo_args --manifest-path plugins/relay/companion/Cargo.toml
           export ECHO_ARGS="$(cygpath -w "$PWD/plugins/relay/companion/target/debug/examples/echo_args.exe")"
-          # The newest published release, for the download check.
-          export RELEASED_VERSION=$(gh release view --repo "${{ github.repository }}" --json tagName --jq '.tagName | ltrimstr("v")')
+          # The newest published release, for the download check. Empty while that is one from before the
+          # rename to relay, whose assets have the old name.
+          export RELEASED_VERSION=$(gh release view --repo "${{ github.repository }}" --json tagName,assets \
+            --jq 'select(any(.assets[]; .name == "relay-companion-x86_64-pc-windows-msvc.tar.gz")) | .tagName | ltrimstr("v")')
           unset RELAY_COMPANION_BIN CLAUDE_PLUGIN_DATA
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .github/scripts/test-companion-ps1.ps1
           pwsh -NoProfile -File .github/scripts/test-companion-ps1.ps1
