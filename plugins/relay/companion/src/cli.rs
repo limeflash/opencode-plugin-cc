@@ -410,23 +410,16 @@ impl Tracker {
             store.upsert_job(&job)?;
             job
         } else {
-            // Claimed under the state lock, and only from `queued`: a second worker for the same job
-            // (a duplicate spawn, a manual rerun) must not run it again or take over its record.
+            let me = std::process::id();
             let job = store
                 .update_job(&job.id, |j| {
-                    if j.status != Status::Queued {
-                        return;
-                    }
-                    j.status = Status::Running;
-                    j.pid = Some(std::process::id());
-                    j.started_at = Some(now);
+                    jobs::claim(j, me);
                     if j.log_file.is_none() {
                         j.log_file = Some(log_file);
                     }
                 })?
                 .ok_or_else(|| anyhow!("No job file for {}", job.id))?;
-            let claimed = job.status == Status::Running && job.pid == Some(std::process::id());
-            if !claimed && job.status != Status::Cancelled {
+            if !jobs::is_claimed_by(&job, me) && job.status != Status::Cancelled {
                 bail!(
                     "Job {} is {:?}, not queued: not running it again",
                     job.id,

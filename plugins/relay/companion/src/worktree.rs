@@ -76,7 +76,7 @@ fn is_sparse(repo: &Path) -> bool {
 }
 
 /// POSIX single-quote `v` for a copy-paste shell command; plain safe strings stay as they are.
-fn shell_quote(v: &str) -> String {
+pub(crate) fn shell_quote(v: &str) -> String {
     let plain = !v.is_empty()
         && v.chars()
             .all(|c| c.is_ascii_alphanumeric() || "/._-+=:,@%".contains(c));

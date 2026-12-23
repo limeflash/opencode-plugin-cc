@@ -51,22 +51,22 @@ Remove-Item Env:\RELAY_COMPANION_BIN
 if (-not $env:RELEASED_VERSION) {
     Write-Host 'skip the download check: no release has this launcher''s assets yet'
 } else {
-# 3. A released version is downloaded, verified and cached (plugin.json pinned to a released version).
-$plugin = Join-Path $env:RUNNER_TEMP ("plugin-ps-" + $PSVersionTable.PSVersion.Major)
-Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $plugin
-Copy-Item -Recurse (Join-Path $PSScriptRoot '..\..\plugins\relay') $plugin
-$manifest = Join-Path $plugin '.claude-plugin\plugin.json'
-(Get-Content -Raw $manifest) -replace '"version":\s*"[^"]*"', ('"version": "' + $env:RELEASED_VERSION + '"') | Set-Content -NoNewline -Encoding Ascii $manifest
-$env:CLAUDE_PLUGIN_DATA = Join-Path $env:RUNNER_TEMP ("data-ps-" + $PSVersionTable.PSVersion.Major)
-Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $env:CLAUDE_PLUGIN_DATA
-$help = (& (Join-Path $plugin 'scripts\companion.ps1') help) -join "`n"
-Check 'downloaded binary runs' ($help -match 'adversarial-review') $true
-$binDir = Join-Path $env:CLAUDE_PLUGIN_DATA "bin\$env:RELEASED_VERSION"
-Check 'cached exe' (Test-Path (Join-Path $binDir 'relay-companion.exe')) $true
-Check 'not built' (Test-Path (Join-Path $env:CLAUDE_PLUGIN_DATA 'build')) $false
-Check 'nothing left behind' (@(Get-ChildItem -Force $binDir | Where-Object { $_.Name -like '.*' }).Count) 0
-$help = (& (Join-Path $plugin 'scripts\companion.ps1') help) -join "`n"
-Check 'second run from cache' ($help -match 'adversarial-review') $true
+    # 3. A released version is downloaded, verified and cached (plugin.json pinned to a released version).
+    $plugin = Join-Path $env:RUNNER_TEMP ("plugin-ps-" + $PSVersionTable.PSVersion.Major)
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $plugin
+    Copy-Item -Recurse (Join-Path $PSScriptRoot '..\..\plugins\relay') $plugin
+    $manifest = Join-Path $plugin '.claude-plugin\plugin.json'
+    (Get-Content -Raw $manifest) -replace '"version":\s*"[^"]*"', ('"version": "' + $env:RELEASED_VERSION + '"') | Set-Content -NoNewline -Encoding Ascii $manifest
+    $env:CLAUDE_PLUGIN_DATA = Join-Path $env:RUNNER_TEMP ("data-ps-" + $PSVersionTable.PSVersion.Major)
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $env:CLAUDE_PLUGIN_DATA
+    $help = (& (Join-Path $plugin 'scripts\companion.ps1') help) -join "`n"
+    Check 'downloaded binary runs' ($help -match 'adversarial-review') $true
+    $binDir = Join-Path $env:CLAUDE_PLUGIN_DATA "bin\$env:RELEASED_VERSION"
+    Check 'cached exe' (Test-Path (Join-Path $binDir 'relay-companion.exe')) $true
+    Check 'not built' (Test-Path (Join-Path $env:CLAUDE_PLUGIN_DATA 'build')) $false
+    Check 'nothing left behind' (@(Get-ChildItem -Force $binDir | Where-Object { $_.Name -like '.*' }).Count) 0
+    $help = (& (Join-Path $plugin 'scripts\companion.ps1') help) -join "`n"
+    Check 'second run from cache' ($help -match 'adversarial-review') $true
 }
 
 if ($failures -gt 0) { Write-Host "$failures check(s) failed"; exit 1 }

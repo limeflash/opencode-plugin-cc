@@ -44,6 +44,9 @@ time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32", default-features = false, features = ["signal", "process"] }
 
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
 # The crate is its own workspace, with Cargo.lock beside it: Claude Code installs only plugins/relay,
 # and the launcher's fallback build must stay locked and optimised there too.
 [profile.release]

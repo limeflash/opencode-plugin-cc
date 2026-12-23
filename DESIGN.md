@@ -355,6 +355,12 @@ Verified with codex-cli 0.180.0 (Windows on CI, `windows.sandbox = "unelevated"`
   time (formatting), rand (or getrandom), libc (unix) / windows-sys (windows). No async runtime, no clap
   (hand-written parser matching the codex flag grammar, with good errors).
 - `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` all clean.
+- `src/verify` (tests only) goes beyond examples. Two small models explore every order of steps, with a
+  crash between any two: the life of a background job (launcher, two workers, `cancel`, the sweep, reused
+  pids) and three Codex runs sharing a temp directory. The decisions in them are the functions the
+  program itself uses, so keep those free of I/O. Each model is also run with a safeguard removed and
+  must notice. Random-input rules (`proptest`) cover quoting, redaction, merging settings and choosing
+  processes to stop. Not covered: more processes than modelled, and what the system does with locks.
 - Tests: unit tests for arg splitting, event parsing (fixtures in `tests/fixtures/*.jsonl` recorded
   from real opencode), last-message extraction, JSON extraction/validation, redaction, model resolution,
   state locking/pruning/liveness, permission JSON merge. Integration tests with a fake opencode

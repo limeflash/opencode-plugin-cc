@@ -123,7 +123,7 @@ impl Prefs {
 /// Apply to `current` (the user-wide file as it is now) only what changed from `before` to `after`
 /// (what this writer read and what it wants), so another workspace's concurrent edits survive.
 /// Aliases and Codex variables merge per name.
-fn merge_prefs(mut current: Prefs, before: &Prefs, after: Prefs) -> Prefs {
+pub(crate) fn merge_prefs(mut current: Prefs, before: &Prefs, after: Prefs) -> Prefs {
     if after.default_model != before.default_model {
         current.default_model = after.default_model;
     }
@@ -334,14 +334,9 @@ impl Store {
         let Some(mut job) = self.read_job_file(id) else {
             return Ok(None);
         };
-        let was_cancelled = job.status == crate::jobs::Status::Cancelled;
-        let (error, completed_at) = (job.error.clone(), job.completed_at.clone());
+        let before = job.summary_only();
         f(&mut job);
-        if was_cancelled && job.status != crate::jobs::Status::Cancelled {
-            job.status = crate::jobs::Status::Cancelled;
-            job.error = error;
-            job.completed_at = completed_at;
-        }
+        crate::jobs::keep_cancelled(&before, &mut job);
         job.updated_at = crate::now_rfc3339();
         self.write_job_file(&job)?;
         let summary = job.summary_only();
@@ -398,19 +393,8 @@ pub fn workspace_root(cwd: &Path) -> PathBuf {
 fn upsert(state: &mut State, summary: Job) {
     match state.jobs.iter_mut().find(|j| j.id == summary.id) {
         Some(existing) => {
-            let keep_cancelled = existing.status == crate::jobs::Status::Cancelled
-                && summary.status != crate::jobs::Status::Cancelled;
-            let (status, error, completed_at) = (
-                existing.status,
-                existing.error.clone(),
-                existing.completed_at.clone(),
-            );
-            *existing = summary;
-            if keep_cancelled {
-                existing.status = status;
-                existing.error = error;
-                existing.completed_at = completed_at;
-            }
+            let before = std::mem::replace(existing, summary);
+            crate::jobs::keep_cancelled(&before, existing);
         }
         None => state.jobs.push(summary),
     }

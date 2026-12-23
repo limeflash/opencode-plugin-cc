@@ -137,7 +137,7 @@ fn start_process_without_handles(cmd: &Command) -> Option<u32> {
 /// One argument quoted for a Windows command line, as `CommandLineToArgvW` reads it back: wrapped in
 /// quotes when it has spaces, tabs or quotes (or is empty); backslashes doubled only before a quote.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn windows_quote(arg: &str) -> String {
+pub(crate) fn windows_quote(arg: &str) -> String {
     if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
         return arg.to_owned();
     }
@@ -236,7 +236,7 @@ pub fn kill_orphaned_group(pgid: u32) {
 
 /// Pids in `pgid` whose command is one of our programs, from `ps -o pid=,pgid=,command=` output.
 #[cfg_attr(not(any(unix, test)), allow(dead_code))]
-fn group_members(table: &str, pgid: u32) -> Vec<u32> {
+pub(crate) fn group_members(table: &str, pgid: u32) -> Vec<u32> {
     table
         .lines()
         .filter_map(|line| {
@@ -281,7 +281,7 @@ fn with_descendants(pid: u32) -> Vec<u32> {
 
 /// Pure part of [`with_descendants`]: walk a `pid ppid` table breadth-first from `root`.
 #[cfg(unix)]
-fn descendants_from_table(root: u32, table: &str) -> Vec<u32> {
+pub(crate) fn descendants_from_table(root: u32, table: &str) -> Vec<u32> {
     let pairs: Vec<(u32, u32)> = table
         .lines()
         .filter_map(|line| {
@@ -374,8 +374,44 @@ fn tasklist(pid: u32) -> Option<String> {
 /// be killed. A process that is gone is not ours; when `ps` / `tasklist` cannot run at all, the answer
 /// is unknown and counts as ours, so cancel still works.
 pub fn looks_like_ours(pid: u32) -> bool {
+    match program_of(pid) {
+        Program::Gone => false,
+        Program::Unknown => true,
+        Program::Is(text) => is_our_program(&text),
+    }
+}
+
+/// Whether `pid` runs and could be one of our programs, for deciding that a job's worker is gone. A
+/// reused pid must not keep a dead job "running" for ever, but failing a live job is worse than
+/// noticing late, so unlike [`looks_like_ours`] any mention of our names counts.
+pub fn may_be_ours(pid: u32) -> bool {
+    match program_of(pid) {
+        Program::Gone => false,
+        Program::Unknown => true,
+        Program::Is(text) => mentions_us(&text),
+    }
+}
+
+fn mentions_us(text: &str) -> bool {
+    let text = text.to_lowercase();
+    let own = std::env::current_exe()
+        .ok()
+        .and_then(|p| Some(p.file_stem()?.to_string_lossy().to_lowercase()));
+    let names = ["relay-companion", "opencode"];
+    names.iter().any(|name| text.contains(name)) || own.is_some_and(|own| text.contains(&own))
+}
+
+enum Program {
+    Gone,
+    /// `ps` / `tasklist` could not run.
+    Unknown,
+    /// Command line on Unix, image name on Windows.
+    Is(String),
+}
+
+fn program_of(pid: u32) -> Program {
     if pid == 0 || i32::try_from(pid).is_err() {
-        return false;
+        return Program::Gone;
     }
     #[cfg(unix)]
     {
@@ -385,17 +421,18 @@ pub fn looks_like_ours(pid: u32) -> bool {
             .stderr(Stdio::null())
             .output();
         match out {
-            Ok(o) if o.status.success() => is_our_program(&String::from_utf8_lossy(&o.stdout)),
-            // ps ran and found no such process: nothing of ours to kill.
-            Ok(_) => false,
-            Err(_) => true,
+            Ok(o) if o.status.success() => {
+                Program::Is(String::from_utf8_lossy(&o.stdout).into_owned())
+            }
+            Ok(_) => Program::Gone,
+            Err(_) => Program::Unknown,
         }
     }
     #[cfg(windows)]
     {
         match tasklist(pid) {
-            Some(csv) => tasklist_image(&csv, pid).is_some_and(|image| is_our_program(&image)),
-            None => true,
+            Some(csv) => tasklist_image(&csv, pid).map_or(Program::Gone, Program::Is),
+            None => Program::Unknown,
         }
     }
 }
