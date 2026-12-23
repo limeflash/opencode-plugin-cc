@@ -12,6 +12,8 @@
 //! - The labels it grants are kept in `cap_sid` and written without a lock, so parallel first commands
 //!   overwrite each other's and lose write access (4 of 10 runs). One command run alone beforehand
 //!   ([`warm_sandbox`]) settles them (0 of 10). The file itself is never touched here.
+//! - Commands print in the code page of the console codex was started in. A hidden console has the OEM
+//!   one, where Cyrillic becomes `?`, so codex is started through [`host`], which sets UTF-8 first.
 //! - Without `windows.sandbox` in the config a write run silently becomes read-only, so the setting is
 //!   passed on every run.
 
@@ -48,6 +50,12 @@ const WARM_LIMIT: Duration = Duration::from_secs(30 * 60);
 const PIPE_GRACE: Duration = Duration::from_secs(5);
 
 const STDERR_KEEP: usize = 64 * 1024;
+
+/// Hidden subcommand of the companion that runs [`host`].
+pub const HOST_COMMAND: &str = "codex-host";
+
+/// Exit code of [`host`] when codex itself was not found.
+const HOST_MISSING: i32 = 9127;
 
 const TEMP_VARS: [&str; 3] = ["TMPDIR", "TEMP", "TMP"];
 
@@ -436,6 +444,39 @@ enum Stop {
     Hung(String),
 }
 
+/// Windows: `codex-host <codex> <args...>` runs codex in this process's own hidden console after
+/// switching that console to UTF-8, and exits with its code. A wrapper process, because a console's code
+/// page can only be set from inside it, and `cmd /c "chcp … & codex …"` would interpret the arguments.
+pub fn host(args: &[OsString]) -> i32 {
+    let Some((program, args)) = args.split_first() else {
+        return 2;
+    };
+    let _ = Command::new("chcp.com")
+        .arg("65001")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match Command::new(program).args(args).status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HOST_MISSING,
+        Err(e) => {
+            eprintln!("could not start codex: {e}");
+            1
+        }
+    }
+}
+
+/// The command that starts codex: directly, or through [`host`] on Windows.
+fn launcher() -> anyhow::Result<Command> {
+    if !cfg!(windows) {
+        return Ok(Command::new(codex_bin()));
+    }
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg(HOST_COMMAND).arg(codex_bin());
+    Ok(cmd)
+}
+
 /// Run codex to completion, streaming progress. Uses `spec`'s directory, prompt, model, effort,
 /// session, fork, profile, timeout and `strip_repo_env`; the rest is opencode's. Only the process
 /// started here and its descendants are ever stopped.
@@ -451,7 +492,7 @@ pub fn run(
     if cfg!(windows) && spec.profile == Profile::Write {
         warm_sandbox(&spec.dir, &env, on_progress)?;
     }
-    let mut cmd = Command::new(codex_bin());
+    let mut cmd = launcher()?;
     cmd.args(build_args(spec, &opts.images, cfg!(windows)))
         .current_dir(&spec.dir)
         .envs(&env)
@@ -545,6 +586,9 @@ pub fn run(
         crate::process::kill_tree(pid, Duration::ZERO);
     }
     let status = child.wait().ok();
+    if cfg!(windows) && status.and_then(|s| s.code()) == Some(HOST_MISSING) {
+        return Err(spawn_error(std::io::ErrorKind::NotFound.into()));
+    }
     let deadline = Instant::now() + Duration::from_secs(2);
     while !stderr_reader.is_finished() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));

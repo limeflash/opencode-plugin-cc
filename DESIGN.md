@@ -337,6 +337,9 @@ Verified with codex-cli 0.180.0 (Windows on CI, `windows.sandbox = "unelevated"`
   (`codex-sandbox.lock`). The companion never writes `cap_sid`.
 - Without `windows.sandbox` a `workspace-write` run is read-only, again with exit 0. The setting is
   passed on every run, and a write run whose edits were refused for that reason fails.
+- Commands print in the code page of the console Codex runs in. A hidden console has the OEM one, where
+  Cyrillic output turns into `?`. So Codex is started by `opencode-companion codex-host <codex> …`, which
+  sets its own hidden console to UTF-8 first (`chcp 65001`).
 - `exec resume` and `exec fork` have no `--sandbox`; `-c sandbox_mode="…"` does the same.
 - `turn.completed` counts the whole thread, so a resumed run's total includes the earlier ones.
 - An image is stored as `$CODEX_HOME/generated_images/<thread id>/*.png`.

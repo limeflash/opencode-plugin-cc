@@ -98,7 +98,9 @@ def project(ws):
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model)
 threading.Thread(target=server.serve_forever, daemon=True).start()
-base = pathlib.Path(tempfile.mkdtemp(prefix="codex-e2e-")).resolve()
+# Not mkdtemp: on Windows it makes a folder only administrators may open, and the sandbox drops that group.
+base = pathlib.Path(tempfile.gettempdir()).resolve() / f"codex-e2e-{os.getpid()}"
+base.mkdir()
 shared = base / "shared temp"
 shared.mkdir()
 for n in range(200):
@@ -159,6 +161,9 @@ for run in range(RUNS):
         for log in data.rglob("*.log"):
             print("--- log:", log.read_text(encoding="utf-8")[-4000:])
         print("--- last request:", outputs[-3000:])
+        if WINDOWS:
+            for path in (ws, data):
+                print("--- rights:", subprocess.run(["icacls", str(path)], capture_output=True, text=True, errors="replace").stdout)
 
 shutil.rmtree(base, ignore_errors=True)
 print(f"\n{len(failures)} failure(s)")

@@ -182,6 +182,9 @@ pub fn run(argv: Vec<OsString>) -> i32 {
     };
     let sub = first.to_string_lossy().into_owned();
     let rest = &argv[1..];
+    if sub == crate::codex::HOST_COMMAND {
+        return crate::codex::host(rest);
+    }
     if matches!(sub.as_str(), "help" | "--help" | "-h") {
         print_all_usage(false);
         return exit::OK;
