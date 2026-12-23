@@ -1,8 +1,6 @@
 <div align="center">
 
-<img src="assets/cover.webp" width="100%" alt="relay: hand work from Claude Code to other coding agents">
-
-<br>
+<p><img src="assets/cover.webp" width="100%" alt="relay: hand work from Claude Code to other coding agents"></p>
 
 [![CI](https://img.shields.io/github/actions/workflow/status/limeflash/relay-cc/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/limeflash/relay-cc/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/limeflash/relay-cc?style=flat-square&color=D96433)](https://github.com/limeflash/relay-cc/releases)
@@ -35,7 +33,7 @@ One of them is enough.
 
 ## Why
 
-| | |
+| You get | Because |
 |---|---|
 | **Any model** | Pick a provider and model on every call. Aliases (`fast`, `glm`) and fuzzy names (`pickle`) save you from typing full model ids. |
 | **Reviews you can act on** | Each finding has a severity, `file:line`, confidence and a recommendation, checked against a schema. |
