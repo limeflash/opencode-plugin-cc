@@ -1,6 +1,6 @@
 {
   "name": "relay",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Hand work from Claude Code to other coding agents: opencode (75+ providers) or OpenAI Codex. Read-only code reviews with structured findings, tasks as tracked background jobs, isolated worktrees, image generation. Rust runtime.",
   "author": {
     "name": "limeflash",
