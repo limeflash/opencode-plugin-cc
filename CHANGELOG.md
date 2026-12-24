@@ -5,6 +5,7 @@
 ### Fixed
 
 - The log of a Codex job no longer has an empty `exec` line after each command.
+- On Windows, stop a Codex write task with instructions when the sandbox cannot write in the workspace.
 
 ## 0.3.0 — 2026-12-23
 

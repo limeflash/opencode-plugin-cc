@@ -583,9 +583,9 @@ fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
 // ---------------------------------------------------------------------------------------------
 // running
 
-/// Run one do-nothing command in the write sandbox, alone, so the labels and rights exist before the
-/// model starts commands in parallel. One run at a time on this machine: they all share `cap_sid`.
-/// A codex that cannot do it is left to the real run, which reports what is wrong.
+/// Run a write probe in the sandbox, alone, so the labels and rights exist before the model starts
+/// commands in parallel. One run at a time on this machine: they all share `cap_sid`. If the sandbox
+/// works but cannot write here, stop; other failures are left to the real run to report.
 ///
 /// With `add_dirs` the command has to run under the same settings as the real run, because the
 /// `:workspace` profile ignores `writable_roots` and would leave those folders without rights.
@@ -602,32 +602,60 @@ fn warm_sandbox(
     std::fs::create_dir_all(&root)?;
     let lock = open_lock(&root.join("codex-sandbox.lock"))?;
     lock.lock()?;
-    let mut cmd = Command::new(codex_bin());
-    cmd.arg("sandbox");
-    if add_dirs.is_empty() {
-        cmd.args(["-P", ":workspace"]).arg("-C").arg(dir);
-    } else {
-        cmd.args(["-c", "sandbox_mode=\"workspace-write\"", "-c"])
-            .arg(writable_roots(add_dirs));
-    }
-    cmd.args(["-c", WINDOWS_SANDBOX, "--", "cmd", "/c", "exit 0"])
-        .current_dir(dir)
-        .envs(env);
-    match crate::process::output_within(&mut cmd, WARM_LIMIT) {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => on_progress(&Progress::Noise(format!(
-            "could not prepare the sandbox in advance: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))),
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(codex_bin());
+        cmd.arg("sandbox");
+        if add_dirs.is_empty() {
+            cmd.args(["-P", ":workspace"]).arg("-C").arg(dir);
+        } else {
+            cmd.args(["-c", "sandbox_mode=\"workspace-write\"", "-c"])
+                .arg(writable_roots(add_dirs));
+        }
+        cmd.args(["-c", WINDOWS_SANDBOX, "--", "cmd", "/c"])
+            .args(args)
+            .current_dir(dir)
+            .envs(env);
+        crate::process::output_within(&mut cmd, WARM_LIMIT)
+    };
+    // ponytail: Only the workspace is probed, not the --add-dir folders.
+    let probe = format!(".relay-probe-{}", std::process::id());
+    let result = run(&["mkdir", &probe]);
+    let _ = std::fs::remove_dir(dir.join(&probe));
+    let check = |result: std::io::Result<std::process::Output>| match result {
+        Ok(out) => Ok(out),
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => anyhow::bail!(
-            "The Windows sandbox was still granting rights on {} after {} minutes, so Codex was not started. \
-             Work in a smaller folder, or use --worktree.",
+            "The Windows sandbox was still granting rights on {} after {} minutes, so Codex was \
+             not started. Work in a smaller folder, or use --worktree.",
             dir.display(),
             WARM_LIMIT.as_secs() / 60
         ),
-        Err(e) => return Err(spawn_error(e)),
+        Err(e) => Err(spawn_error(e)),
+    };
+    let out = check(result)?;
+    if !out.status.success() {
+        // Windows localises errors, so do not match their text.
+        if check(run(&["exit 0"]))?.status.success() {
+            let user = std::env::var("USERNAME").unwrap_or_else(|_| "%USERNAME%".into());
+            anyhow::bail!("{}", no_write_message(dir, &user));
+        }
+        on_progress(&Progress::Noise(format!(
+            "could not prepare the sandbox in advance: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
     }
     Ok(())
+}
+
+fn no_write_message(dir: &Path, user: &str) -> String {
+    format!(
+        "The Windows sandbox could not write in {}, so Codex was not started. This usually means the \
+         folder belongs to another account (often Administrators), and Codex can only open a folder \
+         whose permissions you may change. To fix this, run in a terminal opened as administrator: \
+         icacls \"{}\" /setowner \"{}\" /t /c /q. Or, in a git repository, use --worktree.",
+        dir.display(),
+        dir.display(),
+        user
+    )
 }
 
 enum Feed {
@@ -1251,6 +1279,16 @@ mod tests {
 
     fn feed(sink: &mut EventSink, event: Value) -> Option<Progress> {
         sink.feed(&event.to_string(), Instant::now())
+    }
+
+    #[test]
+    fn no_write_message_names_the_folder_and_owner() {
+        let message = no_write_message(Path::new(r"C:\my project"), "alice");
+        assert!(message.contains(r#"icacls "C:\my project" /setowner "alice" /t /c /q"#));
+        assert!(message.contains("Codex was not started"));
+        assert!(message.contains("Administrators"));
+        assert!(message.contains("permissions you may change"));
+        assert!(message.contains("--worktree"));
     }
 
     #[test]

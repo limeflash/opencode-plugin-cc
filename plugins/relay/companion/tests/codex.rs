@@ -157,6 +157,19 @@ fn a_write_task_is_explicit_and_keeps_the_shared_temp_out() {
         .starts_with(&seen[0]));
 }
 
+#[cfg(windows)]
+#[test]
+fn a_write_task_stops_when_the_sandbox_cannot_write() {
+    let env = Env::new();
+    let o = env.run(&["task", "--engine", "codex", "--write", "x"], "no-write");
+    assert_ne!(o.code, 0);
+    assert!(o.stderr.contains("/setowner"), "{}", o.stderr);
+    let log = env.log();
+    assert!(log.contains("cmd /c mkdir .relay-probe-"), "{log}");
+    assert!(log.contains("cmd /c exit 0"), "{log}");
+    assert!(!log.contains("--- exec"), "{log}");
+}
+
 #[test]
 fn another_folder_and_no_mcp_reach_the_run() {
     let env = Env::new();
