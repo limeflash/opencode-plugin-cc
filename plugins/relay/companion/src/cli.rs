@@ -45,7 +45,7 @@ fn usage_for(sub: &str) -> &'static str {
         "ask" => "ask [--engine opencode|codex] [--model M] [--effort E] [--file PATH]... [--no-redact] [--json] [--cwd DIR] <prompt>",
         "review" => "review [--engine opencode|codex] [--base REF] [--scope auto|working-tree|branch] [--model M] [--effort E] [--background] [--fail-on-findings] [--no-redact] [--json] [--cwd DIR]",
         "adversarial-review" => "adversarial-review [--engine opencode|codex] [--base REF] [--scope auto|working-tree|branch] [--model M] [--effort E] [--background] [--fail-on-findings] [--no-redact] [--json] [--cwd DIR] [focus text...]",
-        "task" => "task [--engine opencode|codex] [--write] [--worktree] [--resume-last|--resume|--session ID|--fresh] [--fork] [--model M] [--effort E] [--agent A] [--env NAME=VALUE]... [--command-timeout SECS] [--add-dir DIR]... [--no-mcp] [--background] [--prompt-file F|-] [--no-redact] [--json] [--cwd DIR] [prompt...]",
+        "task" => "task [--engine opencode|codex] [--write|--read-only] [--worktree] [--resume-last|--resume|--session ID|--fresh] [--fork] [--model M] [--effort E] [--agent A] [--env NAME=VALUE]... [--command-timeout SECS] [--add-dir DIR]... [--no-mcp] [--background] [--prompt-file F|-] [--no-redact] [--json] [--cwd DIR] [prompt...]",
         "task-worker" => "task-worker --job-id ID [--cwd DIR]",
         "task-resume-candidate" => "task-resume-candidate [--engine opencode|codex] [--cwd DIR]",
         "image" => "image [--out FILE] [--force] [--image FILE]... [--model M] [--effort E] [--background] [--no-redact] [--json] [--cwd DIR] <what to draw>",
@@ -108,6 +108,7 @@ fn spec_for(sub: &str) -> Spec {
             flags: &[
                 "json",
                 "write",
+                "read-only",
                 "worktree",
                 "resume-last",
                 "resume",
@@ -1076,6 +1077,10 @@ fn cmd_task(rest: &[OsString]) -> Result<i32> {
     let p = args::parse(rest, &spec_for("task"))?;
     let c = ctx(&p)?;
     let write = p.flag("write");
+    // Already the default: accepted so that a caller can say it.
+    if write && p.flag("read-only") {
+        return usage("--read-only conflicts with --write");
+    }
     let worktree_flag = p.flag("worktree");
     if worktree_flag && !write {
         return usage("--worktree requires --write");
