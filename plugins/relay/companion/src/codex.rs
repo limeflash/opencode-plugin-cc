@@ -232,7 +232,9 @@ pub fn parse_env(text: &str) -> Result<(String, String), String> {
     }
     let upper = name.to_ascii_uppercase();
     if TEMP_VARS.contains(&upper.as_str()) || upper == "CODEX_HOME" {
-        return Err(format!("{name} is set by the plugin and cannot be changed"));
+        return Err(format!(
+            "{name} cannot be set here; set it in the environment that relay is started from"
+        ));
     }
     if ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"]
         .iter()

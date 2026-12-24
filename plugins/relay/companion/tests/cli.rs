@@ -254,12 +254,21 @@ fn task_write_foreground_lists_touched_files() {
 
 #[test]
 fn task_without_write_is_read_only() {
+    for args in [
+        &["task", "explain"][..],
+        &["task", "--read-only", "explain"],
+    ] {
+        let env = Env::new();
+        let o = env.run(args, "answer");
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        let log = env.log();
+        assert!(!log.contains("ARG: --auto"), "{args:?}");
+        assert!(log.contains("occ-ro-"), "{args:?}");
+    }
     let env = Env::new();
-    let o = env.run(&["task", "explain"], "answer");
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    let log = env.log();
-    assert!(!log.contains("ARG: --auto"));
-    assert!(log.contains("occ-ro-"));
+    let o = env.run(&["task", "--read-only", "--write", "x"], "answer");
+    assert_eq!(o.code, 2);
+    assert!(o.stderr.contains("conflicts with --write"), "{}", o.stderr);
 }
 
 #[test]

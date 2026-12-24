@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `task` accepts `--read-only`, which is already its default, instead of stopping on it. Together with
+  `--write` it is refused.
+- The refusal of `--env TMP=…` (also `TEMP`, `TMPDIR`, `CODEX_HOME`) now says what to do instead: set the
+  variable in the environment that relay is started from.
+
 ## 0.3.1 — 2026-12-24
 
 ### Fixed
