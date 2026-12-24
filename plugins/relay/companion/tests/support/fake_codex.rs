@@ -22,7 +22,13 @@ fn main() {
         }
         // The command a hung run left running, or somebody else's Codex.
         Some("sleep") => return std::thread::sleep(Duration::from_secs(60)),
-        Some("sandbox") => return log(&args, ""),
+        Some("sandbox") => {
+            log(&args, "");
+            if mode == "no-write" && args.iter().any(|arg| arg == "mkdir") {
+                std::process::exit(1);
+            }
+            return;
+        }
         Some("app-server") => return import(&mode),
         Some("mcp") if mode == "mcp-broken" => {
             eprintln!("Error: invalid configuration");

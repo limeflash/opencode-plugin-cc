@@ -334,8 +334,9 @@ Verified with codex-cli 0.180.0 (Windows on CI, `windows.sandbox = "unelevated"`
   emptying it needs the exclusive lock.
 - Labels live in `$CODEX_HOME/cap_sid`, written without a lock. Four commands started together in a new
   folder lost writes in 4 of 10 runs, on a small and on a large project, and Codex still exited with 0.
-  After `codex sandbox -P :workspace … cmd /c "exit 0"` alone: 0 of 10. Those run one at a time
-  (`codex-sandbox.lock`). The companion never writes `cap_sid`.
+  After `codex sandbox -P :workspace … cmd /c "exit 0"` alone: 0 of 10. Preparation now creates a
+  probe directory to check that the sandbox can write; it runs one at a time (`codex-sandbox.lock`).
+  The companion removes the probe and never writes `cap_sid`.
 - Without `windows.sandbox` a `workspace-write` run is read-only, again with exit 0. The setting is
   passed on every run, and a write run whose edits were refused for that reason fails.
 - Commands print in the code page of the console Codex runs in. A hidden console has the OEM one, where

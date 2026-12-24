@@ -8,6 +8,7 @@ every write arrived (Codex exits with 0 even when a command was refused), Cyrill
 file names, contents and output, and the shared temp directory got no rights from the sandbox.
 A folder beside the project is closed in the first run and open in the others, which name it with
 --add-dir. Those also have an MCP server configured and must not start it (--no-mcp).
+On Windows one more task runs in a folder the sandbox cannot write in: it must stop before Codex starts.
 """
 
 import http.server
@@ -188,6 +189,7 @@ for run in range(RUNS):
             return got.stdout
         check(rights(shared) and not any(s in rights(shared) for s in sids), "it has no sandbox rights either")
         check(any(s in rights(ws) for s in sids), "(the same check does find them on the project)")
+        check(not list(ws.glob(".relay-probe-*")), "the write probe was removed")
     if len(failures) > failed_before:
         print("--- job:", json.dumps({k: job.get(k) for k in ("status", "error", "raw")}, ensure_ascii=False))
         print("--- stderr:", err[-2000:])
@@ -197,6 +199,25 @@ for run in range(RUNS):
         if WINDOWS:
             for path in (ws, data):
                 print("--- rights:", subprocess.run(["icacls", str(path)], capture_output=True, text=True, errors="replace").stdout)
+
+if WINDOWS:
+    print("\n== a folder the sandbox cannot write in", flush=True)
+    Model.requests.clear()
+    # Here mkdtemp is wanted: see above. The Codex home and the environment are those of the last run.
+    closed = pathlib.Path(tempfile.mkdtemp(dir=base))
+    done = subprocess.run(
+        [companion, "task", "--engine", "codex", "--write", "--", "почини сумму"],
+        cwd=closed, env=env, capture_output=True, timeout=600,
+    )
+    err = done.stderr.decode("utf-8", "replace")
+    failed_before = len(failures)
+    check(done.returncode != 0, "the task failed")
+    check("/setowner" in err, "the error says how to fix the folder")
+    check(not Model.requests, "Codex was not started")
+    check(not list(closed.iterdir()), "nothing was left in the folder")
+    if len(failures) > failed_before:
+        print(f"--- exit {done.returncode}, stderr:", err[-2000:])
+        print("--- rights:", subprocess.run(["icacls", str(closed)], capture_output=True, text=True, errors="replace").stdout)
 
 shutil.rmtree(base, ignore_errors=True)
 print(f"\n{len(failures)} failure(s)")
