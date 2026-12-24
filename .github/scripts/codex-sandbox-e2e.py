@@ -14,6 +14,7 @@ import http.server
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -53,8 +54,19 @@ TURNS = [
 ]
 
 
+def tool_outputs(request):
+    return [json.dumps(i, ensure_ascii=False) for i in request["input"] if i.get("type", "").endswith("_output")]
+
+
+def wait_for(session):
+    args = json.dumps({"session_id": int(session), "chars": "", "yield_time_ms": 30000})
+    return {"type": "function_call", "call_id": f"w{len(Model.requests)}-{session}", "name": "write_stdin", "arguments": args}
+
+
 class Model(http.server.BaseHTTPRequestHandler):
     requests = []
+    turns = 0
+    outputs = 0
 
     def log_message(self, *args):
         pass
@@ -64,8 +76,17 @@ class Model(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("content-length", 0)))
-        turn = TURNS[min(len(Model.requests), len(TURNS) - 1)]
         Model.requests.append(json.loads(body))
+        # Like a real model: a command that is still running is waited for, not taken as finished. The
+        # first build of Go takes longer than one call may on a slow machine.
+        outputs = tool_outputs(Model.requests[-1])
+        running = [m[1] for o in outputs[Model.outputs:] if (m := re.search(r"Process running with session ID (\d+)", o))]
+        Model.outputs = len(outputs)
+        if running:
+            turn = [wait_for(session) for session in running]
+        else:
+            turn = TURNS[min(Model.turns, len(TURNS) - 1)]
+            Model.turns += 1
         usage = {"input_tokens": 10, "input_tokens_details": None, "output_tokens": 5, "output_tokens_details": None, "total_tokens": 15}
         events = [{"type": "response.created", "response": {"id": "r"}}]
         events += [{"type": "response.output_item.done", "item": item} for item in turn]
@@ -111,6 +132,7 @@ for n in range(200):
 for run in range(RUNS):
     print(f"\n== {size}, run {run + 1}: new Codex home, new folder", flush=True)
     Model.requests.clear()
+    Model.turns = Model.outputs = 0
     root = base / str(run)
     home, ws, data = root / "home", root / "проект", root / "data"
     home.mkdir(parents=True)
@@ -147,7 +169,7 @@ for run in range(RUNS):
         text = file.read_text(encoding="utf-8-sig").strip() if file.exists() else None
         check(text == f"привет {i}", f"parallel command {i} wrote its file: {text!r}")
     check("a + b // исправлено" in (ws / "sum.go").read_text(encoding="utf-8"), "the edit was applied")
-    outputs = json.dumps(Model.requests[-1]["input"][-9:], ensure_ascii=False) if Model.requests else ""
+    outputs = "\n".join(tool_outputs(Model.requests[-1])) if Model.requests else ""
     check("ok  \\texample.com/sum" in outputs, "go test passed in the sandbox")
     check(all(f"вывод {i}" in outputs for i in range(4)), "command output is intact")
     check(len(list(beside.iterdir())) == (4 if opened else 0), "the folder beside is " + ("open to all four commands" if opened else "closed"))

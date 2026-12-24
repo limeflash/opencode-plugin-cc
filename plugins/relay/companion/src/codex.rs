@@ -1160,6 +1160,8 @@ impl EventSink {
                     message: string(&item["message"]),
                 })
             }
+            // Only the envelope of commands that come as `command_execution` themselves.
+            "tool_call" if item["tool"] == "exec" => return None,
             kind @ ("mcp_tool_call" | "tool_call" | "web_search") => ToolCall {
                 tool: item["tool"].as_str().unwrap_or(kind).to_owned(),
                 status,
@@ -1450,6 +1452,12 @@ mod tests {
             &mut sink,
             serde_json::json!({"type":"item.completed","item":{"id":"3","type":"agent_message","text":"готово"}}),
         );
+        let calls = sink.tool_calls.len();
+        feed(
+            &mut sink,
+            serde_json::json!({"type":"item.completed","item":{"id":"4","type":"tool_call","tool":"exec"}}),
+        );
+        assert_eq!(sink.tool_calls.len(), calls, "an envelope is not a call");
         assert!(sink.failure(true, "").is_some(), "the turn has not ended");
         feed(
             &mut sink,
