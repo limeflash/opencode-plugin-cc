@@ -1,6 +1,6 @@
 [package]
 name = "relay-companion"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 rust-version = "1.89"
 description = "Runtime behind the relay plugin for Claude Code: runs opencode or Codex read-only or with writes, tracks jobs, reviews diffs."
