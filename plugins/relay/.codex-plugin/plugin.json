@@ -1,6 +1,6 @@
 {
   "name": "relay",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Use opencode from Codex: ask any of its 75+ providers, review your changes read-only with structured findings, or delegate tasks as tracked background jobs. Rust runtime.",
   "author": {
     "name": "limeflash"
